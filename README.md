@@ -6,7 +6,7 @@ This workspace is split into a browser client and an AGX inference service.
 
 | Path | Purpose |
 |---|---|
-| `client/` | React/Vite browser UI for single-image inference, batch queues, previews, history, and exports. |
+| `client/` | React/Vite browser UI for single-image inference, batch queues, previews, standard-label review, history, and exports. |
 | `local-client/` | Persistent Python batch runner, run-state writer, and dataset exporters. |
 | `locate-anything-inference/` | FastAPI inference service and AGX operational scripts. Sync this directory to the AGX. |
 | `docs/` | Shared project documentation, including the API contract used by both sides. |

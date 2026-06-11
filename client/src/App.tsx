@@ -10,6 +10,7 @@ import {
   AlertCircle,
   BoxSelect,
   CheckCircle2,
+  ClipboardCheck,
   Crosshair,
   Download,
   FileImage,
@@ -37,6 +38,23 @@ import {
   type BatchItem,
   type ManifestEntry,
 } from "./batch";
+import {
+  buildDecision,
+  buildFinalLabelFiles,
+  buildReviewReport,
+  computeEvaluation,
+  createReviewSnapshot,
+  importManualLabelFiles,
+  labelFileToXAny,
+  serializeJsonl,
+  type EvalLabelFile,
+  type EvalMatch,
+  type ImportSummary,
+  type ReviewDecision,
+  type ReviewDecisionType,
+  type ReviewProjectSnapshot,
+} from "./evaluation";
+import { ReviewPage } from "./ReviewPage";
 import type {
   CapabilitiesResponse,
   DecodingMode,
@@ -53,8 +71,9 @@ const TASKS: TaskName[] = ["Detection", "Grounding", "OCR", "GUI", "Pointing"];
 const MODES: DecodingMode[] = ["fast", "hybrid", "slow"];
 const RETRY_DELAYS_MS = [2000, 5000, 10000];
 const IMAGE_EXTENSIONS = new Set([".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"]);
+const REVIEW_STORAGE_KEY = "la.review.v1";
 
-type PageKey = "infer" | "queue";
+type PageKey = "infer" | "queue" | "review";
 type QueueView = "all" | "processing" | "pending" | "completed" | "failed";
 
 type HistoryEntry = {
@@ -129,9 +148,15 @@ export function App() {
   const [queueView, setQueueView] = useState<QueueView>("all");
   const [historyItems, setHistoryItems] = useState<HistoryEntry[]>([]);
   const [selectedQueueItemId, setSelectedQueueItemId] = useState<string | null>(null);
+  const [manualLabels, setManualLabels] = useState<EvalLabelFile[]>(() => loadReviewState().manualLabels);
+  const [reviewDecisions, setReviewDecisions] = useState<ReviewDecision[]>(() => loadReviewState().decisions);
+  const [iouThreshold, setIouThreshold] = useState(() => loadReviewState().iouThreshold);
+  const [importSummary, setImportSummary] = useState<ImportSummary | null>(null);
+  const [selectedReviewMatchId, setSelectedReviewMatchId] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const manifestInputRef = useRef<HTMLInputElement | null>(null);
   const imageSetInputRef = useRef<HTMLInputElement | null>(null);
+  const manualLabelInputRef = useRef<HTMLInputElement | null>(null);
   const resultPanelRef = useRef<HTMLElement | null>(null);
   const batchPanelRef = useRef<HTMLElement | null>(null);
   const batchAbortRef = useRef(false);
@@ -160,6 +185,17 @@ export function App() {
   useEffect(() => {
     localStorage.setItem("la.server", server);
   }, [server]);
+
+  useEffect(() => {
+    localStorage.setItem(
+      REVIEW_STORAGE_KEY,
+      JSON.stringify({
+        manualLabels,
+        decisions: reviewDecisions,
+        iouThreshold,
+      }),
+    );
+  }, [manualLabels, reviewDecisions, iouThreshold]);
 
   useEffect(() => {
     if (!selectedFile) {
@@ -469,6 +505,90 @@ export function App() {
     }
   };
 
+  const handleManualLabelFiles = async (fileList: FileList | null) => {
+    const files = [...(fileList ?? [])];
+    if (!files.length) return;
+    try {
+      const snapshot = await readReviewSnapshot(files);
+      if (snapshot) {
+        setManualLabels(snapshot.manualLabels);
+        setReviewDecisions(snapshot.decisions);
+        setIouThreshold(snapshot.iouThreshold);
+        setImportSummary({
+          files: 1,
+          labels: snapshot.manualLabels.length,
+          shapes: snapshot.manualLabels.reduce((sum, file) => sum + file.shapes.length, 0),
+          issues: [],
+        });
+        setError(null);
+        setStatus("Project loaded");
+        setPage("review");
+        return;
+      }
+      const entries = manifestEntries.length ? manifestEntries : batchItems.map((item) => item.entry);
+      const imported = await importManualLabelFiles(files, entries);
+      setManualLabels((current) => mergeManualLabels(current, imported.labels));
+      setImportSummary(imported.summary);
+      setError(null);
+      setStatus("Labels imported");
+      setPage("review");
+    } catch (err) {
+      setError(errorMessage(err));
+      setStatus("Label import failed");
+    } finally {
+      if (manualLabelInputRef.current) manualLabelInputRef.current.value = "";
+    }
+  };
+
+  const setReviewDecision = (match: EvalMatch, type: ReviewDecisionType) => {
+    const decision = buildDecision(match, type);
+    setReviewDecisions((items) => [decision, ...items.filter((item) => item.matchId !== match.id)]);
+  };
+
+  const clearManualLabels = () => {
+    setManualLabels([]);
+    setReviewDecisions([]);
+    setImportSummary(null);
+    setSelectedReviewMatchId(null);
+    setStatus("Review cleared");
+  };
+
+  const exportReviewReport = () => {
+    const report = buildReviewReport(evaluation, reviewDecisions);
+    downloadBlob("locate-anything-eval-report.json", JSON.stringify(report, null, 2), "application/json");
+  };
+
+  const exportFinalLabels = async () => {
+    const { default: JSZip } = await import("jszip");
+    const zip = new JSZip();
+    const finalLabels = buildFinalLabelFiles(manualLabels, evaluation.matches);
+    for (const file of finalLabels) {
+      zip.file(`final_labels/${safeFileName(file.imageId)}.json`, JSON.stringify(labelFileToXAny(file), null, 2));
+    }
+    zip.file("review/decisions.jsonl", serializeJsonl(reviewDecisions));
+    zip.file("eval/report.json", JSON.stringify(buildReviewReport(evaluation, reviewDecisions), null, 2));
+    const blob = await zip.generateAsync({ type: "blob" });
+    downloadBlob("locate-anything-final-labels.zip", blob, "application/zip");
+  };
+
+  const saveReviewProject = async () => {
+    const snapshot = createReviewSnapshot(iouThreshold, manualLabels, reviewDecisions, evaluation);
+    try {
+      if ("showDirectoryPicker" in window) {
+        const handle = await (window as WindowWithDirectoryPicker).showDirectoryPicker({ mode: "readwrite" });
+        await writeReviewProject(handle, snapshot);
+        setStatus("Project saved");
+        return;
+      }
+      downloadBlob("locate-anything-review-project.json", JSON.stringify(snapshot, null, 2), "application/json");
+      setStatus("Project snapshot downloaded");
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") return;
+      setError(errorMessage(err));
+      setStatus("Project save failed");
+    }
+  };
+
   const previewBatchItem = (item: BatchItem) => {
     setSelectedQueueItemId(item.id);
     if (!item.file) {
@@ -496,6 +616,10 @@ export function App() {
     [selectedQueueItemId, visibleQueueItems],
   );
   const selectedVisibleQueueItemId = selectedVisibleQueueItem?.id ?? null;
+  const evaluation = useMemo(
+    () => computeEvaluation(manualLabels, batchItems, iouThreshold, reviewDecisions),
+    [batchItems, iouThreshold, manualLabels, reviewDecisions],
+  );
 
   useEffect(() => {
     if (!visibleQueueItems.length) return;
@@ -532,17 +656,15 @@ export function App() {
             <ListChecks size={18} />
           </Button>
           <Button
-            className="nav-item"
+            className={`nav-item ${page === "review" ? "active" : ""}`}
             variant="ghost"
             shape="square"
             size="sm"
-            aria-label="Metrics"
-            onClick={() => {
-              setPage("infer");
-              window.setTimeout(() => resultPanelRef.current?.scrollIntoView({ behavior: "smooth" }), 0);
-            }}
+            aria-label="Review"
+            aria-current={page === "review" ? "page" : undefined}
+            onClick={() => setPage("review")}
           >
-            <Gauge size={18} />
+            <ClipboardCheck size={18} />
           </Button>
         </nav>
       </aside>
@@ -560,6 +682,7 @@ export function App() {
             tabs={[
               { value: "infer", label: "Inference" },
               { value: "queue", label: "Queue" },
+              { value: "review", label: "Review" },
             ]}
           />
           <div className="server-strip">
@@ -623,6 +746,14 @@ export function App() {
           multiple
           {...({ webkitdirectory: "", directory: "" } as Record<string, string>)}
           onChange={(event) => handleImageFiles(event.currentTarget.files)}
+        />
+        <input
+          ref={manualLabelInputRef}
+          className="hidden-file"
+          type="file"
+          accept=".json,.jsonl,.ndjson,application/json"
+          multiple
+          onChange={(event) => void handleManualLabelFiles(event.currentTarget.files)}
         />
 
         {page === "infer" ? (
@@ -931,7 +1062,7 @@ export function App() {
             </section>
           </aside>
         </div>
-        ) : (
+        ) : page === "queue" ? (
           <QueuePage
             batchItems={visibleQueueItems}
             allBatchItems={batchItems}
@@ -953,6 +1084,24 @@ export function App() {
             onExportPredictions={exportPredictions}
             onExportCategories={exportCategories}
             onExportXAny={() => void exportXAny()}
+          />
+        ) : (
+          <ReviewPage
+            batchItems={batchItems}
+            manualLabels={manualLabels}
+            matches={evaluation.matches}
+            totals={evaluation.totals}
+            iouThreshold={iouThreshold}
+            setIouThreshold={setIouThreshold}
+            importSummary={importSummary}
+            selectedMatchId={selectedReviewMatchId}
+            setSelectedMatchId={setSelectedReviewMatchId}
+            onImportLabels={() => manualLabelInputRef.current?.click()}
+            onSaveProject={() => void saveReviewProject()}
+            onExportReport={exportReviewReport}
+            onExportFinal={() => void exportFinalLabels()}
+            onClearManual={clearManualLabels}
+            onDecision={setReviewDecision}
           />
         )}
       </section>
@@ -1324,6 +1473,113 @@ function isImageFile(file: File) {
   return [...IMAGE_EXTENSIONS].some((ext) => lower.endsWith(ext));
 }
 
+function loadReviewState(): {
+  manualLabels: EvalLabelFile[];
+  decisions: ReviewDecision[];
+  iouThreshold: number;
+} {
+  try {
+    const raw = localStorage.getItem(REVIEW_STORAGE_KEY);
+    if (!raw) return { manualLabels: [], decisions: [], iouThreshold: 0.5 };
+    const parsed = JSON.parse(raw) as Partial<{
+      manualLabels: EvalLabelFile[];
+      decisions: ReviewDecision[];
+      iouThreshold: number;
+    }>;
+    return {
+      manualLabels: Array.isArray(parsed.manualLabels) ? parsed.manualLabels : [],
+      decisions: Array.isArray(parsed.decisions) ? parsed.decisions : [],
+      iouThreshold: typeof parsed.iouThreshold === "number" ? parsed.iouThreshold : 0.5,
+    };
+  } catch {
+    return { manualLabels: [], decisions: [], iouThreshold: 0.5 };
+  }
+}
+
+function mergeManualLabels(current: EvalLabelFile[], incoming: EvalLabelFile[]) {
+  const merged = new Map(current.map((file) => [file.imageId, { ...file, shapes: [...file.shapes] }]));
+  for (const file of incoming) {
+    merged.set(file.imageId, { ...file, shapes: [...file.shapes] });
+  }
+  return [...merged.values()].sort((a, b) => a.imageId.localeCompare(b.imageId));
+}
+
+async function readReviewSnapshot(files: File[]): Promise<ReviewProjectSnapshot | null> {
+  if (files.length !== 1 || !files[0].name.toLowerCase().endsWith(".json")) return null;
+  const parsed = JSON.parse(await files[0].text()) as Partial<ReviewProjectSnapshot>;
+  if (parsed.version !== "locate-anything-review-v0.1") return null;
+  return {
+    version: "locate-anything-review-v0.1",
+    savedAt: parsed.savedAt || new Date().toISOString(),
+    iouThreshold: typeof parsed.iouThreshold === "number" ? parsed.iouThreshold : 0.5,
+    manualLabels: Array.isArray(parsed.manualLabels) ? parsed.manualLabels : [],
+    decisions: Array.isArray(parsed.decisions) ? parsed.decisions : [],
+    evaluation: parsed.evaluation ?? computeEvaluation([], [], 0.5, []),
+  };
+}
+
+async function writeReviewProject(root: FileSystemDirectoryHandleLike, snapshot: ReviewProjectSnapshot) {
+  await writeTextFile(root, "project.json", JSON.stringify(snapshot, null, 2));
+  await writeTextFile(root, "eval/report.json", JSON.stringify(buildReviewReport(snapshot.evaluation, snapshot.decisions), null, 2));
+  await writeTextFile(
+    root,
+    "eval/matches.jsonl",
+    serializeJsonl(snapshot.evaluation.matches.map((match) => ({
+      id: match.id,
+      image_id: match.imageId,
+      label: match.label,
+      status: match.status,
+      iou: match.iou,
+      gt_id: match.gt?.id,
+      pred_id: match.pred?.id,
+      decision: match.decision?.type,
+    }))),
+  );
+  await writeTextFile(root, "review/decisions.jsonl", serializeJsonl(snapshot.decisions));
+  for (const file of snapshot.manualLabels) {
+    await writeTextFile(root, `manual_labels/xany/${safeFileName(file.imageId)}.json`, JSON.stringify(labelFileToXAny(file), null, 2));
+  }
+  for (const file of buildFinalLabelFiles(snapshot.manualLabels, snapshot.evaluation.matches)) {
+    await writeTextFile(root, `final_labels/${safeFileName(file.imageId)}.json`, JSON.stringify(labelFileToXAny(file), null, 2));
+  }
+}
+
+async function writeTextFile(root: FileSystemDirectoryHandleLike, path: string, content: string) {
+  const parts = path.split("/");
+  const fileName = parts.pop();
+  if (!fileName) return;
+  let dir = root;
+  for (const part of parts) {
+    dir = await dir.getDirectoryHandle(part, { create: true });
+  }
+  const fileHandle = await dir.getFileHandle(fileName, { create: true });
+  const writable = await fileHandle.createWritable();
+  await writable.write(content);
+  await writable.close();
+}
+
+function safeFileName(value: string) {
+  return value.replace(/[^a-zA-Z0-9_-]+/g, "_") || "image";
+}
+
 function sleep(ms: number) {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
+
+type WindowWithDirectoryPicker = Window & {
+  showDirectoryPicker: (options?: { mode?: "read" | "readwrite" }) => Promise<FileSystemDirectoryHandleLike>;
+};
+
+type FileSystemDirectoryHandleLike = {
+  getDirectoryHandle: (name: string, options?: { create?: boolean }) => Promise<FileSystemDirectoryHandleLike>;
+  getFileHandle: (name: string, options?: { create?: boolean }) => Promise<FileSystemFileHandleLike>;
+};
+
+type FileSystemFileHandleLike = {
+  createWritable: () => Promise<FileSystemWritableFileStreamLike>;
+};
+
+type FileSystemWritableFileStreamLike = {
+  write: (data: string) => Promise<void>;
+  close: () => Promise<void>;
+};

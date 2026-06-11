@@ -187,7 +187,8 @@ h2 {
   min-height: 0;
 }
 
-.queue-page {
+.queue-page,
+.review-page {
   display: grid;
   align-content: start;
   gap: 14px;
@@ -218,7 +219,9 @@ h2 {
   gap: 10px;
 }
 
-.queue-metrics div {
+.queue-metrics div,
+.review-metrics div,
+.import-summary div {
   display: grid;
   gap: 4px;
   min-height: 74px;
@@ -231,9 +234,117 @@ h2 {
   font-size: 12px;
 }
 
-.queue-metrics strong {
+.queue-metrics strong,
+.review-metrics strong,
+.import-summary strong {
   color: #151515;
   font-size: 22px;
+}
+
+.review-metrics {
+  display: grid;
+  grid-template-columns: repeat(8, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.review-detail-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 420px;
+  gap: 12px;
+  align-items: start;
+}
+
+.review-table {
+  max-height: 560px;
+}
+
+.review-preview {
+  display: grid;
+  gap: 10px;
+  min-height: 360px;
+  border: 1px solid #ececec;
+  border-radius: 8px;
+  padding: 10px;
+  background: #fbfbfb;
+}
+
+.review-preview-stage {
+  min-height: 300px;
+}
+
+.review-overlay rect {
+  vector-effect: non-scaling-stroke;
+}
+
+.review-box.manual rect {
+  fill: rgba(22, 163, 74, 0.1);
+  stroke: #16a34a;
+  stroke-width: 3;
+}
+
+.review-box.model rect {
+  fill: rgba(244, 129, 32, 0.12);
+  stroke: #f48120;
+  stroke-dasharray: 9 5;
+  stroke-width: 3;
+}
+
+.review-box.selected rect {
+  stroke-width: 5;
+}
+
+.review-box.manual text {
+  fill: #0f5132;
+}
+
+.review-box.model text {
+  fill: #713f12;
+}
+
+.decision-panel {
+  display: grid;
+  gap: 10px;
+  border-top: 1px solid #e5e5e5;
+  padding-top: 10px;
+}
+
+.decision-panel > div:first-child {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.decision-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.threshold-control {
+  width: 120px;
+}
+
+.import-summary {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.issue-list {
+  display: grid;
+  gap: 6px;
+  max-height: 180px;
+  overflow: auto;
+  color: #5c5c5c;
+  font-size: 12px;
+}
+
+.issue-list div {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
 }
 
 .queue-section-head {
@@ -324,14 +435,30 @@ h2 {
   color: #17663a;
 }
 
+.status-chip.tp {
+  background: #e8f5ee;
+  color: #17663a;
+}
+
 .status-chip.skipped {
   background: #e6f6f3;
   color: #0f766e;
 }
 
-.status-chip.failed {
+.status-chip.failed,
+.status-chip.fp {
   background: #fff1f0;
   color: #b42318;
+}
+
+.status-chip.fn {
+  background: #fff7ed;
+  color: #9a3412;
+}
+
+.status-chip.label_conflict {
+  background: #eef2ff;
+  color: #3730a3;
 }
 
 .queue-table-row {
@@ -756,6 +883,14 @@ code {
     grid-template-columns: 1fr;
   }
 
+  .review-detail-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .review-metrics {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+
   .control-pane {
     border-top: 1px solid #dcdcdc;
     border-left: 0;
@@ -793,6 +928,11 @@ code {
   }
 
   .queue-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .review-metrics,
+  .import-summary {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }

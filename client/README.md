@@ -14,15 +14,23 @@ HTTP contract lives in `../docs/api-spec.md`.
 
 Visible buttons, text inputs, selects, checkboxes, tabs, and tables use Kumo components.
 
-The browser UI covers service connection, capabilities, single-image inference, local overlay rendering, manifest-driven batch inference, hash-based duplicate skipping, and export downloads for:
+The browser UI covers service connection, capabilities, single-image inference, local overlay rendering, manifest-driven batch inference, hash-based duplicate skipping, standard-label review, and export downloads for:
 
 - `predictions.jsonl`
 - `categories.yaml`
 - X-AnyLabeling-style JSON files packed into `locate-anything-labels.zip`
+- IoU review reports and final reviewed X-AnyLabeling labels
 
 Browser exports are download-based. If the workflow must write directly into an existing dataset directory without browser prompts, add a Python local client core in the next phase.
 
 The Queue page shows the active batch queue, processing state, unfinished items, completed/skipped items, errors, and recent processing history.
+
+The Review page imports existing standard labels from X-AnyLabeling/LabelMe JSON,
+COCO JSON, or prediction-style JSONL, computes label-aware IoU against current
+batch model predictions, and stores review decisions in browser local storage.
+Use `Save project` to write a persistent local folder through the browser File
+System Access API when available; otherwise the app downloads a project JSON
+snapshot that can be imported again through `Import labels`.
 
 ## Commands
 
