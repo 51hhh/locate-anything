@@ -79,3 +79,34 @@ Or use the wrapper script from the workspace root:
 ```bash
 ./local-client/scripts/smoke_agx.sh
 ```
+
+## Local Project Sidecar
+
+Start a small stdlib HTTP service for local project save/load integration:
+
+```bash
+PYTHONPATH=local-client python3 -m la_batch.cli project-server \
+  --root ./runs \
+  --host 127.0.0.1 \
+  --port 8765
+```
+
+Useful endpoints:
+
+```text
+GET  /health
+GET  /project?project=demo
+GET  /project/file?project=demo&file=project.json
+POST /project/save
+```
+
+`POST /project/save` accepts text files:
+
+```json
+{
+  "project": "demo",
+  "files": [
+    { "path": "project.json", "content": "{...}\n" }
+  ]
+}
+```

@@ -12,6 +12,7 @@ from la_batch.api import LocateApiError
 from la_batch.cli import main
 from la_batch.exporters import export_all
 from la_batch.manifest import entries_from_images, load_manifest, read_jsonl, resolve_image_path
+from la_batch.project_server import ProjectServiceError, summarize_project, write_project_files
 from la_batch.state import init_project, make_record, save_state
 
 
@@ -310,6 +311,40 @@ class BatchCoreTest(unittest.TestCase):
                 )
 
             self.assertEqual(code, 1)
+
+    def test_project_server_writes_files_and_summarizes_project(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            payload = {
+                "version": "locate-anything-review-v0.1",
+                "savedAt": "2026-06-12T00:00:00+08:00",
+                "iouThreshold": 0.5,
+                "qualityPolicy": {"autoAcceptIou": 0.8, "minBoxArea": 64},
+                "manualLabels": [{"imageId": "img"}],
+                "decisions": [{"matchId": "m1"}],
+            }
+
+            result = write_project_files(root, "demo", [
+                {"path": "project.json", "content": json.dumps(payload)},
+                {"path": "manifest.jsonl", "content": '{"image_id":"img","path":"img.png"}\n'},
+            ])
+
+            self.assertEqual(result["written"], ["project.json", "manifest.jsonl"])
+            self.assertTrue((root / "demo" / "project.json").exists())
+            summary = summarize_project(root / "demo")
+            self.assertEqual(summary["manifest_count"], 1)
+            self.assertEqual(summary["review"]["manual_label_files"], 1)
+            self.assertEqual(summary["review"]["quality_policy"], {"autoAcceptIou": 0.8, "minBoxArea": 64})
+
+    def test_project_server_rejects_path_traversal(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaises(ProjectServiceError):
+                write_project_files(root, "demo", [{"path": "../escape.txt", "content": "bad"}])
+            with self.assertRaises(ProjectServiceError):
+                write_project_files(root, "demo", [{"path": "/", "content": "bad"}])
+            with self.assertRaises(ProjectServiceError):
+                write_project_files(root, "../outside", [{"path": "project.json", "content": "{}"}])
 
 
 if __name__ == "__main__":

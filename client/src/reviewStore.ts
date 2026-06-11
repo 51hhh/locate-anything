@@ -3,6 +3,7 @@ import type {
   EvalLabelFile,
   ReviewDecision,
   ReviewDecisionHistoryEntry,
+  ReviewQualityPolicy,
 } from "./evaluation";
 
 export type StoredReviewState = {
@@ -11,6 +12,7 @@ export type StoredReviewState = {
   iouThreshold: number;
   categoryMappings: CategoryMappingEntry[];
   decisionHistory: ReviewDecisionHistoryEntry[];
+  qualityPolicy: ReviewQualityPolicy;
 };
 
 const DB_NAME = "locate-anything-review";
@@ -60,6 +62,10 @@ export function emptyReviewState(): StoredReviewState {
     iouThreshold: 0.5,
     categoryMappings: [],
     decisionHistory: [],
+    qualityPolicy: {
+      autoAcceptIou: 0.75,
+      minBoxArea: 0,
+    },
   };
 }
 
@@ -128,5 +134,18 @@ function normalizeState(value: unknown): StoredReviewState {
       : 0.5,
     categoryMappings: Array.isArray(parsed.categoryMappings) ? parsed.categoryMappings : [],
     decisionHistory: Array.isArray(parsed.decisionHistory) ? parsed.decisionHistory : [],
+    qualityPolicy: normalizeQualityPolicy(parsed.qualityPolicy),
+  };
+}
+
+function normalizeQualityPolicy(value: unknown): ReviewQualityPolicy {
+  const parsed = value && typeof value === "object" ? value as Partial<ReviewQualityPolicy> : {};
+  return {
+    autoAcceptIou: typeof parsed.autoAcceptIou === "number" && Number.isFinite(parsed.autoAcceptIou)
+      ? Math.max(0.05, Math.min(0.99, parsed.autoAcceptIou))
+      : 0.75,
+    minBoxArea: typeof parsed.minBoxArea === "number" && Number.isFinite(parsed.minBoxArea)
+      ? Math.max(0, parsed.minBoxArea)
+      : 0,
   };
 }

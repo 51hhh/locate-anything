@@ -164,6 +164,24 @@ describe("evaluation matching", () => {
     expect(result.totals.difficultManual).toBe(1);
     expect(result.totals.ignoredManual).toBe(1);
   });
+
+  it("applies min model box area quality policy before FP accounting", () => {
+    const result = computeEvaluation(
+      [labelFile("img", [])],
+      [batchItem("img", [
+        det("small_noise", [0, 0, 5, 5]),
+        det("person", [10, 10, 50, 50]),
+      ])],
+      0.5,
+      [],
+      { qualityPolicy: { autoAcceptIou: 0.75, minBoxArea: 100 } },
+    );
+
+    expect(result.totals.modelShapes).toBe(1);
+    expect(result.totals.ignoredPredictions).toBe(1);
+    expect(result.totals.unmatchedFp).toBe(1);
+    expect(result.matches.map((match) => match.label)).toEqual(["person"]);
+  });
 });
 
 describe("final labels", () => {

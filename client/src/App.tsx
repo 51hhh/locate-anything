@@ -63,6 +63,7 @@ import {
   type ReviewDecisionHistoryEntry,
   type ReviewDecisionType,
   type ReviewProjectSnapshot,
+  type ReviewQualityPolicy,
 } from "./evaluation";
 import {
   buildDatasetExportFiles,
@@ -166,6 +167,7 @@ export function App() {
   const [reviewDecisions, setReviewDecisions] = useState<ReviewDecision[]>([]);
   const [reviewHistory, setReviewHistory] = useState<ReviewDecisionHistoryEntry[]>([]);
   const [categoryMappings, setCategoryMappings] = useState<CategoryMappingEntry[]>([]);
+  const [qualityPolicy, setQualityPolicy] = useState<ReviewQualityPolicy>({ autoAcceptIou: 0.75, minBoxArea: 0 });
   const [iouThreshold, setIouThreshold] = useState(0.5);
   const [reviewStoreLoaded, setReviewStoreLoaded] = useState(false);
   const [importSummary, setImportSummary] = useState<ImportSummary | null>(null);
@@ -212,6 +214,7 @@ export function App() {
         setReviewDecisions(stored.decisions);
         setReviewHistory(stored.decisionHistory);
         setCategoryMappings(stored.categoryMappings);
+        setQualityPolicy(stored.qualityPolicy);
         setIouThreshold(stored.iouThreshold);
         setReviewStoreLoaded(true);
       })
@@ -235,13 +238,14 @@ export function App() {
         iouThreshold,
         categoryMappings,
         decisionHistory: reviewHistory,
+        qualityPolicy,
       }).catch((err) => {
         setError(errorMessage(err));
         setStatus("Review project save failed");
       });
     }, 250);
     return () => window.clearTimeout(handle);
-  }, [categoryMappings, iouThreshold, manualLabels, reviewDecisions, reviewHistory, reviewStoreLoaded]);
+  }, [categoryMappings, iouThreshold, manualLabels, qualityPolicy, reviewDecisions, reviewHistory, reviewStoreLoaded]);
 
   useEffect(() => {
     if (!selectedFile) {
@@ -561,6 +565,7 @@ export function App() {
         setReviewDecisions(snapshot.decisions);
         setReviewHistory(snapshot.decisionHistory ?? []);
         setCategoryMappings(snapshot.categoryMappings ?? []);
+        setQualityPolicy(snapshot.qualityPolicy);
         setIouThreshold(snapshot.iouThreshold);
         setImportSummary({
           files: 1,
@@ -632,11 +637,24 @@ export function App() {
     setStatus(`Undo ${last.action}`);
   };
 
+  const patchManualShapeFlags = (shapeId: string, patch: { ignored?: boolean; difficult?: boolean; crowd?: boolean }) => {
+    setManualLabels((files) =>
+      files.map((file) => ({
+        ...file,
+        shapes: file.shapes.map((shape) => (
+          shape.id === shapeId ? { ...shape, ...patch } : shape
+        )),
+      })),
+    );
+    setStatus("Manual label flags updated");
+  };
+
   const clearManualLabels = () => {
     setManualLabels([]);
     setReviewDecisions([]);
     setReviewHistory([]);
     setCategoryMappings([]);
+    setQualityPolicy({ autoAcceptIou: 0.75, minBoxArea: 0 });
     setImportSummary(null);
     setSelectedReviewMatchId(null);
     void clearStoredReviewState();
@@ -662,7 +680,7 @@ export function App() {
   };
 
   const saveReviewProject = async () => {
-    const snapshot = createReviewSnapshot(iouThreshold, manualLabels, reviewDecisions, evaluation, categoryMappings, reviewHistory);
+    const snapshot = createReviewSnapshot(iouThreshold, manualLabels, reviewDecisions, evaluation, categoryMappings, reviewHistory, qualityPolicy);
     try {
       if ("showDirectoryPicker" in window) {
         const handle = await (window as WindowWithDirectoryPicker).showDirectoryPicker({ mode: "readwrite" });
@@ -716,8 +734,8 @@ export function App() {
   );
   const selectedVisibleQueueItemId = selectedVisibleQueueItem?.id ?? null;
   const evaluation = useMemo(
-    () => computeEvaluation(manualLabels, batchItems, iouThreshold, reviewDecisions, { categoryMappings }),
-    [batchItems, categoryMappings, iouThreshold, manualLabels, reviewDecisions],
+    () => computeEvaluation(manualLabels, batchItems, iouThreshold, reviewDecisions, { categoryMappings, qualityPolicy }),
+    [batchItems, categoryMappings, iouThreshold, manualLabels, qualityPolicy, reviewDecisions],
   );
   const reviewReport = useMemo(
     () => buildReviewReport(evaluation, reviewDecisions),
@@ -1200,10 +1218,14 @@ export function App() {
             totals={evaluation.totals}
             thresholdSummary={evaluation.thresholdSummary}
             confusionMatrix={reviewReport.confusion_matrix}
+            categorySummary={reviewReport.category_summary}
+            statusSummary={reviewReport.status_summary}
+            iouBuckets={reviewReport.iou_buckets}
             iouThreshold={iouThreshold}
             setIouThreshold={setIouThreshold}
             categoryMappings={categoryMappings}
             reviewHistory={reviewHistory}
+            qualityPolicy={qualityPolicy}
             importSummary={importSummary}
             selectedMatchId={selectedReviewMatchId}
             setSelectedMatchId={setSelectedReviewMatchId}
@@ -1220,6 +1242,8 @@ export function App() {
             onCategoryMappingChange={(sourceLabel, patch) =>
               setCategoryMappings((items) => updateCategoryMapping(items, sourceLabel, patch))}
             onResetCategoryMappings={() => setCategoryMappings(resetCategoryMappings(manualLabels, batchItems))}
+            onQualityPolicyChange={(patch) => setQualityPolicy((current) => ({ ...current, ...patch }))}
+            onPatchManualShapeFlags={patchManualShapeFlags}
           />
         )}
       </section>
@@ -1627,11 +1651,24 @@ async function readReviewSnapshot(files: File[]): Promise<ReviewProjectSnapshot 
     version: "locate-anything-review-v0.1",
     savedAt: parsed.savedAt || new Date().toISOString(),
     iouThreshold: typeof parsed.iouThreshold === "number" ? parsed.iouThreshold : 0.5,
+    qualityPolicy: normalizeReviewQualityPolicy(parsed.qualityPolicy),
     manualLabels: Array.isArray(parsed.manualLabels) ? parsed.manualLabels : [],
     decisions: Array.isArray(parsed.decisions) ? parsed.decisions : [],
     decisionHistory: Array.isArray(parsed.decisionHistory) ? parsed.decisionHistory : [],
     categoryMappings: Array.isArray(parsed.categoryMappings) ? parsed.categoryMappings : [],
     evaluation: parsed.evaluation ?? computeEvaluation([], [], 0.5, []),
+  };
+}
+
+function normalizeReviewQualityPolicy(value: unknown): ReviewQualityPolicy {
+  const parsed = value && typeof value === "object" ? value as Partial<ReviewQualityPolicy> : {};
+  return {
+    autoAcceptIou: typeof parsed.autoAcceptIou === "number" && Number.isFinite(parsed.autoAcceptIou)
+      ? Math.max(0.05, Math.min(0.99, parsed.autoAcceptIou))
+      : 0.75,
+    minBoxArea: typeof parsed.minBoxArea === "number" && Number.isFinite(parsed.minBoxArea)
+      ? Math.max(0, parsed.minBoxArea)
+      : 0,
   };
 }
 

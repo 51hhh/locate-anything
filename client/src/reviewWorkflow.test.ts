@@ -6,6 +6,7 @@ import {
   buildFinalLabelFiles,
   buildReviewReport,
   computeEvaluation,
+  createReviewSnapshot,
   type EvalLabelFile,
   type EvalShape,
 } from "./evaluation";
@@ -45,6 +46,22 @@ describe("review workflow smoke", () => {
     expect(finalLabels[0].shapes.map((item) => item.label)).toContain("person");
     expect(exports.categories.map((item) => item.name)).toEqual(["vehicle", "person"]);
     expect(exports.files.some((file) => file.path === "exports/coco/instances.json")).toBe(true);
+  });
+
+  it("keeps quality policy in saved review snapshots", () => {
+    const evaluation = computeEvaluation([], [], 0.5, []);
+    const snapshot = createReviewSnapshot(
+      0.6,
+      [],
+      [],
+      evaluation,
+      [],
+      [],
+      { autoAcceptIou: 0.82, minBoxArea: 128 },
+    );
+
+    expect(snapshot.iouThreshold).toBe(0.6);
+    expect(snapshot.qualityPolicy).toEqual({ autoAcceptIou: 0.82, minBoxArea: 128 });
   });
 });
 

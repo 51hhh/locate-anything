@@ -53,6 +53,12 @@ def main(argv: list[str] | None = None) -> int:
     smoke.add_argument("--min-marks", type=nonnegative_int, default=0, help="Fail unless at least N boxes/points are produced")
     smoke.set_defaults(func=cmd_smoke)
 
+    project_server = sub.add_parser("project-server", help="Serve local project save/load endpoints")
+    project_server.add_argument("--root", type=Path, default=Path.cwd(), help="Project root directory")
+    project_server.add_argument("--host", default="127.0.0.1")
+    project_server.add_argument("--port", type=positive_int, default=8765)
+    project_server.set_defaults(func=cmd_project_server)
+
     args = parser.parse_args(argv)
     return int(args.func(args) or 0)
 
@@ -267,6 +273,13 @@ def cmd_smoke(args: argparse.Namespace) -> int:
             return 1
         print(json.dumps({"smoke": "ok", "marks": marks, "min_marks": args.min_marks}, ensure_ascii=False))
     return code
+
+
+def cmd_project_server(args: argparse.Namespace) -> int:
+    from .project_server import serve_project_api
+
+    serve_project_api(args.root, args.host, args.port)
+    return 0
 
 
 def parse_formats(value: str) -> set[str]:

@@ -72,6 +72,11 @@ export type CategoryMappingEntry = {
   action: CategoryMappingAction;
 };
 
+export type ReviewQualityPolicy = {
+  autoAcceptIou: number;
+  minBoxArea: number;
+};
+
 export type EvalStatus = "tp" | "fp" | "fn" | "label_conflict";
 
 export type EvalMatch = {
@@ -187,6 +192,7 @@ export type ReviewProjectSnapshot = {
   version: "locate-anything-review-v0.1";
   savedAt: string;
   iouThreshold: number;
+  qualityPolicy: ReviewQualityPolicy;
   manualLabels: EvalLabelFile[];
   decisions: ReviewDecision[];
   decisionHistory: ReviewDecisionHistoryEntry[];
@@ -324,11 +330,12 @@ export function computeEvaluation(
   options: {
     categoryMappings?: CategoryMappingEntry[];
     iouThresholds?: number[];
+    qualityPolicy?: ReviewQualityPolicy;
   } = {},
 ): EvaluationResult {
   const modelLabels = modelLabelFilesFromBatch(batchItems);
-  const normalizedManualLabels = normalizeLabelFilesForEvaluation(manualLabels, options.categoryMappings ?? []);
-  const normalizedModelLabels = normalizeLabelFilesForEvaluation(modelLabels, options.categoryMappings ?? []);
+  const normalizedManualLabels = normalizeLabelFilesForEvaluation(manualLabels, options.categoryMappings ?? [], options.qualityPolicy, "manual");
+  const normalizedModelLabels = normalizeLabelFilesForEvaluation(modelLabels, options.categoryMappings ?? [], options.qualityPolicy, "model");
   const main = computeEvaluationCore(normalizedManualLabels, normalizedModelLabels, iouThreshold, decisions);
   const thresholds = uniqueThresholds([...(options.iouThresholds ?? [0.5, 0.75, 0.9]), iouThreshold]);
   return {
@@ -368,8 +375,10 @@ function computeEvaluationCore(
     const allManual = (manualByImage.get(imageId)?.shapes ?? []).filter((shape) => shape.bbox);
     const ignoredManual = allManual.filter(isIgnoredForEvaluation);
     const manual = allManual.filter((shape) => !isIgnoredForEvaluation(shape));
-    const model = (modelByImage.get(imageId)?.shapes ?? [])
-      .filter((shape) => shape.bbox && !isIgnoredForEvaluation(shape));
+    const allModel = (modelByImage.get(imageId)?.shapes ?? []).filter((shape) => shape.bbox);
+    const ignoredModel = allModel.filter(isIgnoredForEvaluation);
+    const model = allModel.filter((shape) => !isIgnoredForEvaluation(shape));
+    ignoredPredictions += ignoredModel.length;
     const usedGt = new Set<string>();
     const usedPred = new Set<string>();
 
@@ -750,11 +759,13 @@ export function createReviewSnapshot(
   evaluation: EvaluationResult,
   categoryMappings: CategoryMappingEntry[] = [],
   decisionHistory: ReviewDecisionHistoryEntry[] = [],
+  qualityPolicy: ReviewQualityPolicy = { autoAcceptIou: 0.75, minBoxArea: 0 },
 ): ReviewProjectSnapshot {
   return {
     version: "locate-anything-review-v0.1",
     savedAt: new Date().toISOString(),
     iouThreshold,
+    qualityPolicy,
     manualLabels,
     decisions,
     decisionHistory,
@@ -767,20 +778,31 @@ export function serializeJsonl(rows: unknown[]) {
   return rows.map((row) => JSON.stringify(row)).join("\n") + (rows.length ? "\n" : "");
 }
 
-function normalizeLabelFilesForEvaluation(files: EvalLabelFile[], mappings: CategoryMappingEntry[]) {
-  if (!mappings.length) return files;
+function normalizeLabelFilesForEvaluation(
+  files: EvalLabelFile[],
+  mappings: CategoryMappingEntry[],
+  qualityPolicy: ReviewQualityPolicy | undefined,
+  source: "manual" | "model",
+) {
   const bySource = new Map(mappings.map((item) => [item.sourceLabel, item]));
   return files.map((file) => ({
     ...file,
     shapes: file.shapes.map((shape) => {
       const mapping = bySource.get(shape.label);
-      if (!mapping) return shape;
+      const withQuality = applyQualityPolicy(shape, qualityPolicy, source);
+      if (!mapping) return withQuality;
       if (mapping.action === "ignore") {
-        return { ...shape, ignored: true };
+        return { ...withQuality, ignored: true };
       }
-      return { ...shape, label: mapping.targetLabel || shape.label };
+      return { ...withQuality, label: mapping.targetLabel || shape.label };
     }),
   }));
+}
+
+function applyQualityPolicy(shape: EvalShape, qualityPolicy: ReviewQualityPolicy | undefined, source: "manual" | "model") {
+  if (!qualityPolicy || source !== "model" || !shape.bbox || qualityPolicy.minBoxArea <= 0) return shape;
+  const area = Math.max(0, shape.bbox[2] - shape.bbox[0]) * Math.max(0, shape.bbox[3] - shape.bbox[1]);
+  return area < qualityPolicy.minBoxArea ? { ...shape, ignored: true } : shape;
 }
 
 function isIgnoredForEvaluation(shape: EvalShape) {

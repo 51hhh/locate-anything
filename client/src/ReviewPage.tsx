@@ -19,18 +19,22 @@ import {
 import type { BatchItem } from "./batch";
 import type {
   CategoryMappingEntry,
+  EvalCategorySummary,
   EvalConfusionCell,
+  EvalIouBucket,
   EvalLabelFile,
   EvalMatch,
+  EvalStatusSummary,
   EvalThresholdSummary,
   EvalTotals,
   ImportSummary,
   ReviewDecisionHistoryEntry,
   ReviewDecisionType,
+  ReviewQualityPolicy,
 } from "./evaluation";
 
 type ReviewView = "all" | "images" | "needs_review" | "current_errors" | "matched" | "fp" | "fn" | "conflicts" | "reviewed";
-const MAX_RENDERED_MATCHES = 1000;
+const MATCH_PAGE_SIZE = 300;
 
 export function ReviewPage({
   batchItems,
@@ -39,10 +43,14 @@ export function ReviewPage({
   totals,
   thresholdSummary,
   confusionMatrix,
+  categorySummary,
+  statusSummary,
+  iouBuckets,
   iouThreshold,
   setIouThreshold,
   categoryMappings,
   reviewHistory,
+  qualityPolicy,
   importSummary,
   selectedMatchId,
   setSelectedMatchId,
@@ -58,6 +66,8 @@ export function ReviewPage({
   onUndoDecision,
   onCategoryMappingChange,
   onResetCategoryMappings,
+  onQualityPolicyChange,
+  onPatchManualShapeFlags,
 }: {
   batchItems: BatchItem[];
   manualLabels: EvalLabelFile[];
@@ -65,10 +75,14 @@ export function ReviewPage({
   totals: EvalTotals;
   thresholdSummary: EvalThresholdSummary[];
   confusionMatrix: EvalConfusionCell[];
+  categorySummary: EvalCategorySummary[];
+  statusSummary: EvalStatusSummary[];
+  iouBuckets: EvalIouBucket[];
   iouThreshold: number;
   setIouThreshold: (value: number) => void;
   categoryMappings: CategoryMappingEntry[];
   reviewHistory: ReviewDecisionHistoryEntry[];
+  qualityPolicy: ReviewQualityPolicy;
   importSummary: ImportSummary | null;
   selectedMatchId: string | null;
   setSelectedMatchId: (id: string) => void;
@@ -84,27 +98,52 @@ export function ReviewPage({
   onUndoDecision: () => void;
   onCategoryMappingChange: (sourceLabel: string, patch: Partial<CategoryMappingEntry>) => void;
   onResetCategoryMappings: () => void;
+  onQualityPolicyChange: (patch: Partial<ReviewQualityPolicy>) => void;
+  onPatchManualShapeFlags: (shapeId: string, patch: { ignored?: boolean; difficult?: boolean; crowd?: boolean }) => void;
 }) {
   const [view, setView] = useState<ReviewView>("needs_review");
+  const [visibleLimit, setVisibleLimit] = useState(MATCH_PAGE_SIZE);
   const anchorMatch = useMemo(
     () => matches.find((match) => match.id === selectedMatchId) ?? null,
     [matches, selectedMatchId],
   );
   const currentImageId = anchorMatch?.imageId ?? null;
-  const visibleMatches = useMemo(() => filterMatches(matches, view, currentImageId), [currentImageId, matches, view]);
-  const renderedMatches = useMemo(() => visibleMatches.slice(0, MAX_RENDERED_MATCHES), [visibleMatches]);
+  const visibleMatches = useMemo(
+    () => filterMatches(matches, view, currentImageId, qualityPolicy.autoAcceptIou),
+    [currentImageId, matches, qualityPolicy.autoAcceptIou, view],
+  );
+  const renderedMatches = useMemo(() => visibleMatches.slice(0, visibleLimit), [visibleLimit, visibleMatches]);
+  const imageRows = useMemo(() => imageSummaries(matches), [matches]);
+  const categoryRows = useMemo(
+    () => [...categorySummary]
+      .sort((a, b) => (b.fp + b.fn + b.conflicts) - (a.fp + a.fn + a.conflicts) || a.label.localeCompare(b.label))
+      .slice(0, 12),
+    [categorySummary],
+  );
+  const maxCategoryTotal = useMemo(
+    () => Math.max(1, ...categoryRows.map((row) => row.tp + row.fp + row.fn)),
+    [categoryRows],
+  );
+  const maxIouBucketCount = useMemo(
+    () => Math.max(1, ...iouBuckets.map((bucket) => bucket.count)),
+    [iouBuckets],
+  );
   const selectedMatch = useMemo(
     () => visibleMatches.find((match) => match.id === selectedMatchId) ?? visibleMatches[0] ?? anchorMatch ?? matches[0] ?? null,
     [anchorMatch, matches, selectedMatchId, visibleMatches],
   );
   const highIouTpMatches = useMemo(
-    () => matches.filter((match) => match.status === "tp" && match.iou >= 0.75 && !match.decision),
-    [matches],
+    () => matches.filter((match) => match.status === "tp" && match.iou >= qualityPolicy.autoAcceptIou && !match.decision),
+    [matches, qualityPolicy.autoAcceptIou],
   );
   const currentImageErrorCount = useMemo(
     () => filterMatches(matches, "current_errors", currentImageId).length,
     [currentImageId, matches],
   );
+
+  useEffect(() => {
+    setVisibleLimit(MATCH_PAGE_SIZE);
+  }, [currentImageId, view]);
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -127,8 +166,8 @@ export function ReviewPage({
 
   const reviewTabs = [
     { value: "all", label: `All ${matches.length}` },
-    { value: "images", label: `Images ${imageSummaries(matches).length}` },
-    { value: "needs_review", label: `Review ${needsReviewCount(matches)}` },
+    { value: "images", label: `Images ${imageRows.length}` },
+    { value: "needs_review", label: `Review ${needsReviewCount(matches, qualityPolicy.autoAcceptIou)}` },
     { value: "current_errors", label: `Image errors ${currentImageErrorCount}` },
     { value: "matched", label: `Matched ${totals.tp}` },
     { value: "fp", label: `FP ${totals.unmatchedFp}` },
@@ -223,7 +262,7 @@ export function ReviewPage({
               variant="secondary"
               icon={<CheckCheck size={14} />}
               disabled={!highIouTpMatches.length}
-              title="Mark TP with IoU >= 0.75 as reviewed"
+              title={`Mark TP with IoU >= ${qualityPolicy.autoAcceptIou.toFixed(2)} as reviewed`}
               onClick={() => onBatchDecision(highIouTpMatches, "keep_manual")}
             >
               Accept high IoU
@@ -256,7 +295,7 @@ export function ReviewPage({
                 </Table.Row>
               </Table.Header>
               <Table.Body>
-                {imageSummaries(matches).map((summary) => (
+                {imageRows.map((summary) => (
                   <Table.Row
                     key={summary.imageId}
                     className="queue-table-row"
@@ -323,7 +362,12 @@ export function ReviewPage({
             </Table>
             {!visibleMatches.length ? <div className="empty-result">No matches</div> : null}
             {visibleMatches.length > renderedMatches.length ? (
-              <div className="empty-result">Showing first {renderedMatches.length} of {visibleMatches.length}</div>
+              <div className="table-more-row">
+                <span>Showing {renderedMatches.length} of {visibleMatches.length}</span>
+                <Button size="sm" variant="secondary" onClick={() => setVisibleLimit((value) => value + MATCH_PAGE_SIZE)}>
+                  Show more
+                </Button>
+              </div>
             ) : null}
           </div>
           )}
@@ -333,7 +377,94 @@ export function ReviewPage({
             matches={matches}
             batchItems={batchItems}
             onDecision={onDecision}
+            onPatchManualShapeFlags={onPatchManualShapeFlags}
           />
+        </div>
+      </section>
+
+      <section className="queue-section">
+        <div className="queue-section-head">
+          <h2>Quality policy</h2>
+          <span>{highIouTpMatches.length} high-IoU TP pending</span>
+        </div>
+        <div className="quality-policy-grid">
+          <Input
+            label="Auto accept IoU"
+            size="sm"
+            type="number"
+            min={0.05}
+            max={0.99}
+            step={0.01}
+            value={qualityPolicy.autoAcceptIou}
+            onChange={(event) => onQualityPolicyChange({ autoAcceptIou: clamp(Number(event.currentTarget.value), 0.05, 0.99) })}
+          />
+          <Input
+            label="Min model box area"
+            size="sm"
+            type="number"
+            min={0}
+            step={1}
+            value={qualityPolicy.minBoxArea}
+            onChange={(event) => onQualityPolicyChange({ minBoxArea: Math.max(0, Number(event.currentTarget.value) || 0) })}
+          />
+        </div>
+      </section>
+
+      <section className="queue-section">
+        <div className="queue-section-head">
+          <h2>Report breakdown</h2>
+          <span>{categorySummary.length} categories / {imageRows.length} images</span>
+        </div>
+        <div className="review-report-grid">
+          <div className="summary-panel">
+            <div className="summary-panel-head">
+              <h3>Categories</h3>
+              <span>errors first</span>
+            </div>
+            <div className="summary-list">
+              {categoryRows.map((row) => (
+                <SummaryBar
+                  key={row.label}
+                  label={row.label}
+                  value={row.tp + row.fp + row.fn}
+                  max={maxCategoryTotal}
+                  detail={`P ${formatRatio(row.precision)} / R ${formatRatio(row.recall)} / ${row.conflicts} conflicts`}
+                />
+              ))}
+              {!categoryRows.length ? <div className="empty-result">No category data</div> : null}
+            </div>
+          </div>
+          <div className="summary-panel">
+            <div className="summary-panel-head">
+              <h3>IoU buckets</h3>
+              <span>{matches.length} matches</span>
+            </div>
+            <div className="summary-list">
+              {iouBuckets.map((bucket) => (
+                <SummaryBar
+                  key={bucket.bucket}
+                  label={bucket.bucket}
+                  value={bucket.count}
+                  max={maxIouBucketCount}
+                  detail={`${bucket.count}`}
+                />
+              ))}
+            </div>
+          </div>
+          <div className="summary-panel">
+            <div className="summary-panel-head">
+              <h3>Status</h3>
+              <span>strict counts</span>
+            </div>
+            <div className="status-summary-list">
+              {statusSummary.map((row) => (
+                <div key={row.status}>
+                  <span className={`status-chip ${row.status}`}>{statusLabel(row.status)}</span>
+                  <strong>{row.count}</strong>
+                </div>
+              ))}
+            </div>
+          </div>
         </div>
       </section>
 
@@ -463,11 +594,13 @@ function ReviewPreview({
   matches,
   batchItems,
   onDecision,
+  onPatchManualShapeFlags,
 }: {
   match: EvalMatch | null;
   matches: EvalMatch[];
   batchItems: BatchItem[];
   onDecision: (match: EvalMatch, type: ReviewDecisionType) => void;
+  onPatchManualShapeFlags: (shapeId: string, patch: { ignored?: boolean; difficult?: boolean; crowd?: boolean }) => void;
 }) {
   const [url, setUrl] = useState<string | null>(null);
   const [size, setSize] = useState({ width: 0, height: 0 });
@@ -560,6 +693,25 @@ function ReviewPreview({
               </Button>
             ) : null}
           </div>
+          {match.gt ? (
+            <div className="flag-actions">
+              <Checkbox
+                label="Ignore GT"
+                checked={Boolean(match.gt.ignored)}
+                onCheckedChange={(checked) => onPatchManualShapeFlags(match.gt!.id, { ignored: Boolean(checked) })}
+              />
+              <Checkbox
+                label="Difficult"
+                checked={Boolean(match.gt.difficult)}
+                onCheckedChange={(checked) => onPatchManualShapeFlags(match.gt!.id, { difficult: Boolean(checked) })}
+              />
+              <Checkbox
+                label="Crowd"
+                checked={Boolean(match.gt.crowd)}
+                onCheckedChange={(checked) => onPatchManualShapeFlags(match.gt!.id, { crowd: Boolean(checked) })}
+              />
+            </div>
+          ) : null}
         </div>
       ) : null}
     </aside>
@@ -588,7 +740,22 @@ function Metric({ label, value }: { label: string; value: string | number }) {
   );
 }
 
-function filterMatches(matches: EvalMatch[], view: ReviewView, currentImageId?: string | null) {
+function SummaryBar({ label, value, max, detail }: { label: string; value: number; max: number; detail: string }) {
+  const width = value <= 0 ? 0 : Math.max(3, Math.min(100, (value / max) * 100));
+  return (
+    <div className="summary-bar-row">
+      <div>
+        <strong>{label}</strong>
+        <span>{detail}</span>
+      </div>
+      <div className="summary-bar-track" aria-hidden="true">
+        <span style={{ width: `${width}%` }} />
+      </div>
+    </div>
+  );
+}
+
+function filterMatches(matches: EvalMatch[], view: ReviewView, currentImageId?: string | null, autoAcceptIou = 0.75) {
   if (view === "all") return matches;
   if (view === "images") return matches;
   if (view === "matched") return matches.filter((match) => match.status === "tp");
@@ -602,11 +769,11 @@ function filterMatches(matches: EvalMatch[], view: ReviewView, currentImageId?: 
       return sameImage && match.status !== "tp";
     });
   }
-  return matches.filter((match) => !match.decision && (match.status !== "tp" || match.iou < 0.75));
+  return matches.filter((match) => !match.decision && (match.status !== "tp" || match.iou < autoAcceptIou));
 }
 
-function needsReviewCount(matches: EvalMatch[]) {
-  return filterMatches(matches, "needs_review").length;
+function needsReviewCount(matches: EvalMatch[], autoAcceptIou: number) {
+  return filterMatches(matches, "needs_review", null, autoAcceptIou).length;
 }
 
 function imageSummaries(matches: EvalMatch[]) {
@@ -693,4 +860,9 @@ function formatRatio(value: number) {
 function clampThreshold(value: number) {
   if (!Number.isFinite(value)) return 0.5;
   return Math.max(0.05, Math.min(0.95, value));
+}
+
+function clamp(value: number, min: number, max: number) {
+  if (!Number.isFinite(value)) return min;
+  return Math.max(min, Math.min(max, value));
 }
