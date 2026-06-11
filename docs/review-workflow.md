@@ -60,17 +60,23 @@ For local disk integration without browser directory access, start the stdlib si
 PYTHONPATH=local-client python3 -m la_batch.cli project-server \
   --root ./runs \
   --host 127.0.0.1 \
-  --port 8765
+  --port 8765 \
+  --allow-origin http://localhost:5173
 ```
+
+The service prints a JSON line with a generated `token`. Paste the sidecar URL, token, and project name into the Web client's **Projects** page. Use `--token` when you want a stable token.
 
 Endpoints:
 
 | Method | Path | Purpose |
 |---|---|---|
 | `GET` | `/health` | Service health and root directory. |
+| `GET` | `/projects` | List projects under the service root. |
 | `GET` | `/project?project=demo` | Project summary, queue counts, review metadata, eval totals. |
 | `GET` | `/project/file?project=demo&file=project.json` | Read one text file inside the project. |
 | `POST` | `/project/save` | Write text files under a project directory. |
+
+All endpoints require `Authorization: Bearer <token>` or `X-LA-Project-Token`, and browser origins must match the configured `--allow-origin` list.
 
 `POST /project/save` body:
 

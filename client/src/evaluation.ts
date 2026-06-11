@@ -482,7 +482,7 @@ function computeEvaluationCore(
       ignoredPredictions,
       difficultManual,
       crowdManual,
-      reviewed: decisionByMatch.size,
+      reviewed: matches.filter((match) => match.decision).length,
       precision: tp + fp > 0 ? tp / (tp + fp) : 0,
       recall: tp + fn > 0 ? tp / (tp + fn) : 0,
       meanIou: tpMatches.length ? tpMatches.reduce((sum, match) => sum + match.iou, 0) / tpMatches.length : 0,
@@ -586,11 +586,12 @@ export function labelFileToXAny(file: EvalLabelFile) {
 }
 
 export function buildReviewReport(result: EvaluationResult, decisions: ReviewDecision[]): ReviewReport {
+  const activeDecisions = filterActiveReviewDecisions(decisions, result.matches);
   return {
     version: "locate-anything-eval-v0.3",
     created_at: new Date().toISOString(),
     totals: result.totals,
-    decisions,
+    decisions: activeDecisions,
     matches: buildMatchRows(result.matches),
     image_summary: buildImageSummary(result.matches),
     category_summary: buildCategorySummary(result.matches),
@@ -599,6 +600,11 @@ export function buildReviewReport(result: EvaluationResult, decisions: ReviewDec
     threshold_summary: result.thresholdSummary,
     confusion_matrix: buildConfusionMatrix(result.matches),
   };
+}
+
+export function filterActiveReviewDecisions(decisions: ReviewDecision[], matches: EvalMatch[]) {
+  const activeMatchIds = new Set(matches.map((match) => match.id));
+  return decisions.filter((decision) => activeMatchIds.has(decision.matchId));
 }
 
 export function buildMatchRows(matches: EvalMatch[]) {

@@ -20,6 +20,7 @@ import {
   ListChecks,
   Play,
   RefreshCw,
+  Save,
   Server,
   Square,
   Upload,
@@ -52,12 +53,14 @@ import {
   buildReviewReport,
   computeEvaluation,
   createReviewSnapshot,
+  filterActiveReviewDecisions,
   importManualLabelFiles,
   labelFileToXAny,
   serializeJsonl,
   type CategoryMappingEntry,
   type EvalLabelFile,
   type EvalMatch,
+  type EvalTotals,
   type ImportSummary,
   type ReviewDecision,
   type ReviewDecisionHistoryEntry,
@@ -69,6 +72,16 @@ import {
   buildDatasetExportFiles,
   buildDatasetExportZip,
 } from "./exporters";
+import {
+  checkProjectSidecar,
+  getProjectSidecarSummary,
+  listProjectSidecarProjects,
+  readProjectSidecarFile,
+  readProjectSidecarFileOptional,
+  saveProjectSidecarFiles,
+  type SidecarHealth,
+  type SidecarProjectSummary,
+} from "./projectSidecar";
 import { ReviewPage } from "./ReviewPage";
 import { clearStoredReviewState, loadStoredReviewState, saveStoredReviewState } from "./reviewStore";
 import type {
@@ -88,7 +101,7 @@ const MODES: DecodingMode[] = ["fast", "hybrid", "slow"];
 const RETRY_DELAYS_MS = [2000, 5000, 10000];
 const IMAGE_EXTENSIONS = new Set([".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"]);
 
-type PageKey = "infer" | "queue" | "review";
+type PageKey = "infer" | "queue" | "review" | "projects";
 type QueueView = "all" | "processing" | "pending" | "completed" | "failed";
 
 type HistoryEntry = {
@@ -100,6 +113,18 @@ type HistoryEntry = {
   points: number;
   createdAt: string;
   message?: string;
+};
+
+type ProjectRecord = {
+  image_id: string;
+  path: string;
+  status?: BatchItem["status"];
+  attempts?: number;
+  entry?: ManifestEntry;
+  source_image_sha256?: string;
+  inference_image_sha256?: string;
+  result?: InferenceResponse | null;
+  error?: { message?: string } | string | null;
 };
 
 const DEFAULT_TASK_DEFAULTS: Record<TaskName, TaskDefault> = {
@@ -172,6 +197,14 @@ export function App() {
   const [reviewStoreLoaded, setReviewStoreLoaded] = useState(false);
   const [importSummary, setImportSummary] = useState<ImportSummary | null>(null);
   const [selectedReviewMatchId, setSelectedReviewMatchId] = useState<string | null>(null);
+  const [sidecarUrl, setSidecarUrl] = useState(() => localStorage.getItem("la.sidecar.url") || "http://127.0.0.1:8765");
+  const [sidecarToken, setSidecarToken] = useState(() => localStorage.getItem("la.sidecar.token") || "");
+  const [sidecarProject, setSidecarProject] = useState(() => localStorage.getItem("la.sidecar.project") || "review-demo");
+  const [sidecarHealth, setSidecarHealth] = useState<SidecarHealth | null>(null);
+  const [sidecarSummary, setSidecarSummary] = useState<SidecarProjectSummary | null>(null);
+  const [sidecarProjects, setSidecarProjects] = useState<SidecarProjectSummary[]>([]);
+  const [sidecarBusy, setSidecarBusy] = useState<"connect" | "save" | "load" | null>(null);
+  const [sidecarStatus, setSidecarStatus] = useState("Not connected");
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const manifestInputRef = useRef<HTMLInputElement | null>(null);
   const imageSetInputRef = useRef<HTMLInputElement | null>(null);
@@ -204,6 +237,18 @@ export function App() {
   useEffect(() => {
     localStorage.setItem("la.server", server);
   }, [server]);
+
+  useEffect(() => {
+    localStorage.setItem("la.sidecar.url", sidecarUrl);
+  }, [sidecarUrl]);
+
+  useEffect(() => {
+    localStorage.setItem("la.sidecar.token", sidecarToken);
+  }, [sidecarToken]);
+
+  useEffect(() => {
+    localStorage.setItem("la.sidecar.project", sidecarProject);
+  }, [sidecarProject]);
 
   useEffect(() => {
     let cancelled = false;
@@ -555,27 +600,137 @@ export function App() {
     }
   };
 
+  const sidecarConfig = () => {
+    if (!sidecarToken.trim()) {
+      throw new Error("Project sidecar token is required.");
+    }
+    return { baseUrl: sidecarUrl, token: sidecarToken.trim() };
+  };
+
+  const refreshSidecarSummary = async () => {
+    const config = sidecarConfig();
+    const [healthResponse, projectsResponse] = await Promise.all([
+      checkProjectSidecar(config),
+      listProjectSidecarProjects(config),
+    ]);
+    setSidecarHealth(healthResponse);
+    setSidecarProjects(projectsResponse);
+    const summary = sidecarProject.trim()
+      ? await getProjectSidecarSummary(config, sidecarProject.trim()).catch(() => null)
+      : null;
+    setSidecarSummary(summary);
+    return { health: healthResponse, projects: projectsResponse, summary };
+  };
+
+  const connectSidecar = async () => {
+    setSidecarBusy("connect");
+    setError(null);
+    setSidecarStatus("Checking sidecar");
+    try {
+      const result = await refreshSidecarSummary();
+      setSidecarStatus(`${result.projects.length} projects available`);
+    } catch (err) {
+      setSidecarHealth(null);
+      setSidecarSummary(null);
+      setSidecarProjects([]);
+      setError(errorMessage(err));
+      setSidecarStatus("Sidecar connection failed");
+    } finally {
+      setSidecarBusy(null);
+    }
+  };
+
+  const saveReviewProjectToSidecar = async () => {
+    const project = sidecarProject.trim();
+    if (!project) {
+      setError("Project name is required.");
+      return;
+    }
+    setSidecarBusy("save");
+    setError(null);
+    setSidecarStatus("Saving project");
+    try {
+      const snapshot = createReviewSnapshot(iouThreshold, manualLabels, activeReviewDecisions, evaluation, categoryMappings, activeReviewHistory, qualityPolicy);
+      const files = buildReviewProjectFiles(snapshot, {
+        batchItems,
+        categoryMappings,
+        finalLabels: buildFinalLabelFiles(manualLabels, evaluation.matches),
+      });
+      const saved = await saveProjectSidecarFiles(sidecarConfig(), project, files);
+      setSidecarSummary(saved.summary);
+      const projectsResponse = await listProjectSidecarProjects(sidecarConfig()).catch(() => sidecarProjects);
+      setSidecarProjects(projectsResponse);
+      setSidecarStatus(`Saved ${saved.written.length} files`);
+    } catch (err) {
+      setError(errorMessage(err));
+      setSidecarStatus("Project save failed");
+    } finally {
+      setSidecarBusy(null);
+    }
+  };
+
+  const loadReviewProjectFromSidecar = async (projectName = sidecarProject.trim()) => {
+    const project = projectName.trim();
+    if (!project) {
+      setError("Project name is required.");
+      return;
+    }
+    setSidecarProject(project);
+    setSidecarBusy("load");
+    setError(null);
+    setSidecarStatus("Loading project");
+    try {
+      const config = sidecarConfig();
+      const projectFile = await readProjectSidecarFile(config, project, "project.json");
+      const snapshot = reviewSnapshotFromText(projectFile.content);
+      if (!snapshot) throw new Error("project.json is not a LocateAnything review project");
+      applyReviewSnapshot(snapshot, "Project loaded from sidecar");
+
+      const records = await loadSidecarProjectRecords(config, project);
+      if (records.length) {
+        const loadedItems = recordsToBatchItems(records);
+        setBatchItems(loadedItems);
+        setManifestEntries(loadedItems.map((item) => item.entry));
+        setBatchStatus(`${loadedItems.length} records loaded from project`);
+      }
+
+      const summary = await getProjectSidecarSummary(config, project).catch(() => null);
+      setSidecarSummary(summary);
+      setSidecarProjects(await listProjectSidecarProjects(config).catch(() => sidecarProjects));
+      setSidecarStatus("Project loaded");
+    } catch (err) {
+      setError(errorMessage(err));
+      setSidecarStatus("Project load failed");
+    } finally {
+      setSidecarBusy(null);
+    }
+  };
+
+  const applyReviewSnapshot = (snapshot: ReviewProjectSnapshot, nextStatus = "Project loaded") => {
+    setManualLabels(snapshot.manualLabels);
+    setReviewDecisions(snapshot.decisions);
+    setReviewHistory(snapshot.decisionHistory ?? []);
+    setCategoryMappings(snapshot.categoryMappings ?? []);
+    setQualityPolicy(snapshot.qualityPolicy);
+    setIouThreshold(snapshot.iouThreshold);
+    setImportSummary({
+      files: 1,
+      labels: snapshot.manualLabels.length,
+      shapes: snapshot.manualLabels.reduce((sum, file) => sum + file.shapes.length, 0),
+      issues: [],
+    });
+    setError(null);
+    setStatus(nextStatus);
+    setPage("review");
+  };
+
   const handleManualLabelFiles = async (fileList: FileList | null) => {
     const files = [...(fileList ?? [])];
     if (!files.length) return;
     try {
       const snapshot = await readReviewSnapshot(files);
       if (snapshot) {
-        setManualLabels(snapshot.manualLabels);
-        setReviewDecisions(snapshot.decisions);
-        setReviewHistory(snapshot.decisionHistory ?? []);
-        setCategoryMappings(snapshot.categoryMappings ?? []);
-        setQualityPolicy(snapshot.qualityPolicy);
-        setIouThreshold(snapshot.iouThreshold);
-        setImportSummary({
-          files: 1,
-          labels: snapshot.manualLabels.length,
-          shapes: snapshot.manualLabels.reduce((sum, file) => sum + file.shapes.length, 0),
-          issues: [],
-        });
-        setError(null);
-        setStatus("Project loaded");
-        setPage("review");
+        applyReviewSnapshot(snapshot);
         return;
       }
       const entries = manifestEntries.length ? manifestEntries : batchItems.map((item) => item.entry);
@@ -646,6 +801,11 @@ export function App() {
         )),
       })),
     );
+    setReviewDecisions((items) => items.filter((decision) => decision.gtId !== shapeId));
+    setReviewHistory((items) =>
+      items.filter((entry) => ![...entry.applied, ...entry.replaced].some((decision) => decision.gtId === shapeId)),
+    );
+    setSelectedReviewMatchId((current) => current?.includes(shapeId) ? null : current);
     setStatus("Manual label flags updated");
   };
 
@@ -680,7 +840,7 @@ export function App() {
   };
 
   const saveReviewProject = async () => {
-    const snapshot = createReviewSnapshot(iouThreshold, manualLabels, reviewDecisions, evaluation, categoryMappings, reviewHistory, qualityPolicy);
+    const snapshot = createReviewSnapshot(iouThreshold, manualLabels, activeReviewDecisions, evaluation, categoryMappings, activeReviewHistory, qualityPolicy);
     try {
       if ("showDirectoryPicker" in window) {
         const handle = await (window as WindowWithDirectoryPicker).showDirectoryPicker({ mode: "readwrite" });
@@ -737,9 +897,17 @@ export function App() {
     () => computeEvaluation(manualLabels, batchItems, iouThreshold, reviewDecisions, { categoryMappings, qualityPolicy }),
     [batchItems, categoryMappings, iouThreshold, manualLabels, qualityPolicy, reviewDecisions],
   );
+  const activeReviewDecisions = useMemo(
+    () => filterActiveReviewDecisions(reviewDecisions, evaluation.matches),
+    [evaluation.matches, reviewDecisions],
+  );
+  const activeReviewHistory = useMemo(
+    () => filterActiveReviewHistory(reviewHistory, activeReviewDecisions),
+    [activeReviewDecisions, reviewHistory],
+  );
   const reviewReport = useMemo(
-    () => buildReviewReport(evaluation, reviewDecisions),
-    [evaluation, reviewDecisions],
+    () => buildReviewReport(evaluation, activeReviewDecisions),
+    [activeReviewDecisions, evaluation],
   );
 
   useEffect(() => {
@@ -781,6 +949,17 @@ export function App() {
             <ListChecks size={18} />
           </Button>
           <Button
+            className={`nav-item ${page === "projects" ? "active" : ""}`}
+            variant="ghost"
+            shape="square"
+            size="sm"
+            aria-label="Projects"
+            aria-current={page === "projects" ? "page" : undefined}
+            onClick={() => setPage("projects")}
+          >
+            <FolderOpen size={18} />
+          </Button>
+          <Button
             className={`nav-item ${page === "review" ? "active" : ""}`}
             variant="ghost"
             shape="square"
@@ -807,6 +986,7 @@ export function App() {
             tabs={[
               { value: "infer", label: "Inference" },
               { value: "queue", label: "Queue" },
+              { value: "projects", label: "Projects" },
               { value: "review", label: "Review" },
             ]}
           />
@@ -1210,7 +1390,7 @@ export function App() {
             onExportCategories={exportCategories}
             onExportXAny={() => void exportXAny()}
           />
-        ) : (
+        ) : page === "review" ? (
           <ReviewPage
             batchItems={batchItems}
             manualLabels={manualLabels}
@@ -1244,6 +1424,31 @@ export function App() {
             onResetCategoryMappings={() => setCategoryMappings(resetCategoryMappings(manualLabels, batchItems))}
             onQualityPolicyChange={(patch) => setQualityPolicy((current) => ({ ...current, ...patch }))}
             onPatchManualShapeFlags={patchManualShapeFlags}
+          />
+        ) : (
+          <ProjectsPage
+            sidecarUrl={sidecarUrl}
+            setSidecarUrl={setSidecarUrl}
+            sidecarToken={sidecarToken}
+            setSidecarToken={setSidecarToken}
+            sidecarProject={sidecarProject}
+            setSidecarProject={setSidecarProject}
+            sidecarHealth={sidecarHealth}
+            sidecarSummary={sidecarSummary}
+            sidecarProjects={sidecarProjects}
+            sidecarBusy={sidecarBusy}
+            sidecarStatus={sidecarStatus}
+            batchCounts={batchCounts}
+            reviewTotals={evaluation.totals}
+            activeDecisionCount={activeReviewDecisions.length}
+            onConnect={() => void connectSidecar()}
+            onRefresh={() => void connectSidecar()}
+            onSave={() => void saveReviewProjectToSidecar()}
+            onLoad={() => void loadReviewProjectFromSidecar()}
+            onSelectProject={(name) => {
+              setSidecarProject(name);
+              void loadReviewProjectFromSidecar(name);
+            }}
           />
         )}
       </section>
@@ -1472,6 +1677,185 @@ function QueuePage({
   );
 }
 
+function ProjectsPage({
+  sidecarUrl,
+  setSidecarUrl,
+  sidecarToken,
+  setSidecarToken,
+  sidecarProject,
+  setSidecarProject,
+  sidecarHealth,
+  sidecarSummary,
+  sidecarProjects,
+  sidecarBusy,
+  sidecarStatus,
+  batchCounts,
+  reviewTotals,
+  activeDecisionCount,
+  onConnect,
+  onRefresh,
+  onSave,
+  onLoad,
+  onSelectProject,
+}: {
+  sidecarUrl: string;
+  setSidecarUrl: (value: string) => void;
+  sidecarToken: string;
+  setSidecarToken: (value: string) => void;
+  sidecarProject: string;
+  setSidecarProject: (value: string) => void;
+  sidecarHealth: SidecarHealth | null;
+  sidecarSummary: SidecarProjectSummary | null;
+  sidecarProjects: SidecarProjectSummary[];
+  sidecarBusy: "connect" | "save" | "load" | null;
+  sidecarStatus: string;
+  batchCounts: ReturnType<typeof countBatch>;
+  reviewTotals: EvalTotals;
+  activeDecisionCount: number;
+  onConnect: () => void;
+  onRefresh: () => void;
+  onSave: () => void;
+  onLoad: () => void;
+  onSelectProject: (name: string) => void;
+}) {
+  return (
+    <section className="queue-page projects-page">
+      <div className="queue-hero">
+        <div>
+          <span className="eyebrow">Local projects</span>
+          <h2>{sidecarStatus}</h2>
+        </div>
+        <div className="batch-actions">
+          <Button size="sm" variant="secondary" icon={<RefreshCw size={14} />} loading={sidecarBusy === "connect"} onClick={onRefresh}>
+            Check
+          </Button>
+          <Button size="sm" variant="primary" icon={<Server size={14} />} loading={sidecarBusy === "connect"} onClick={onConnect}>
+            Connect
+          </Button>
+          <Button size="sm" variant="secondary" icon={<Save size={14} />} loading={sidecarBusy === "save"} onClick={onSave}>
+            Save local
+          </Button>
+          <Button size="sm" variant="secondary" icon={<FolderOpen size={14} />} loading={sidecarBusy === "load"} onClick={onLoad}>
+            Load local
+          </Button>
+        </div>
+      </div>
+
+      <section className="queue-section">
+        <div className="project-config-grid">
+          <Input
+            label="Sidecar URL"
+            size="sm"
+            value={sidecarUrl}
+            onChange={(event) => setSidecarUrl(event.currentTarget.value)}
+          />
+          <Input
+            label="Token"
+            size="sm"
+            type="password"
+            value={sidecarToken}
+            onChange={(event) => setSidecarToken(event.currentTarget.value)}
+          />
+          <Input
+            label="Project"
+            size="sm"
+            value={sidecarProject}
+            onChange={(event) => setSidecarProject(event.currentTarget.value)}
+          />
+        </div>
+      </section>
+
+      <div className="queue-metrics">
+        <div>
+          <span>sidecar</span>
+          <strong>{sidecarHealth?.status || "off"}</strong>
+        </div>
+        <div>
+          <span>batch done</span>
+          <strong>{batchCounts.completed + batchCounts.skipped}</strong>
+        </div>
+        <div>
+          <span>reviewed</span>
+          <strong>{activeDecisionCount}</strong>
+        </div>
+        <div>
+          <span>errors</span>
+          <strong>{reviewTotals.fp + reviewTotals.fn}</strong>
+        </div>
+      </div>
+
+      <div className="project-grid">
+        <section className="queue-section">
+          <div className="queue-section-head">
+            <h2>Projects</h2>
+            <span>{sidecarProjects.length}</span>
+          </div>
+          <div className="table-wrap project-table">
+            <Table>
+              <Table.Header variant="compact" sticky>
+                <Table.Row>
+                  <Table.Head>Name</Table.Head>
+                  <Table.Head>Images</Table.Head>
+                  <Table.Head>Predictions</Table.Head>
+                  <Table.Head>Decisions</Table.Head>
+                  <Table.Head>Errors</Table.Head>
+                </Table.Row>
+              </Table.Header>
+              <Table.Body>
+                {sidecarProjects.map((project) => {
+                  const name = project.name || basename(project.project);
+                  return (
+                    <Table.Row
+                      key={project.project}
+                      className="queue-table-row"
+                      variant={name === sidecarProject ? "selected" : "default"}
+                      tabIndex={0}
+                      onClick={() => onSelectProject(name)}
+                    >
+                      <Table.Cell>{name}</Table.Cell>
+                      <Table.Cell>{project.manifest_count}</Table.Cell>
+                      <Table.Cell>{project.prediction_count}</Table.Cell>
+                      <Table.Cell>{project.review?.decisions ?? 0}</Table.Cell>
+                      <Table.Cell>{project.failed_count}</Table.Cell>
+                    </Table.Row>
+                  );
+                })}
+              </Table.Body>
+            </Table>
+            {!sidecarProjects.length ? <div className="empty-result">No projects</div> : null}
+          </div>
+        </section>
+
+        <section className="queue-section">
+          <div className="queue-section-head">
+            <h2>Summary</h2>
+            <span>{sidecarSummary?.review?.saved_at || ""}</span>
+          </div>
+          <div className="project-summary-list">
+            <SummaryLine label="project" value={sidecarSummary ? basename(sidecarSummary.project) : "none"} />
+            <SummaryLine label="manifest" value={sidecarSummary?.manifest_count ?? 0} />
+            <SummaryLine label="predictions" value={sidecarSummary?.prediction_count ?? 0} />
+            <SummaryLine label="failed" value={sidecarSummary?.failed_count ?? 0} />
+            <SummaryLine label="manual labels" value={sidecarSummary?.review?.manual_label_files ?? 0} />
+            <SummaryLine label="decisions" value={sidecarSummary?.review?.decisions ?? 0} />
+            <SummaryLine label="precision" value={ratioFromUnknown(sidecarSummary?.evaluation?.precision)} />
+            <SummaryLine label="recall" value={ratioFromUnknown(sidecarSummary?.evaluation?.recall)} />
+          </div>
+        </section>
+      </div>
+    </section>
+  );
+}
+
+function SummaryLine({ label, value }: { label: string; value: string | number }) {
+  return (
+    <div>
+      <span>{label}</span>
+      <strong>{value}</strong>
+    </div>
+  );
+}
+
 function QueuePreview({ item }: { item: BatchItem | null }) {
   const [url, setUrl] = useState<string | null>(null);
   const [size, setSize] = useState({ width: 0, height: 0 });
@@ -1630,6 +2014,69 @@ function mergeManualLabels(current: EvalLabelFile[], incoming: EvalLabelFile[]) 
   return [...merged.values()].sort((a, b) => a.imageId.localeCompare(b.imageId));
 }
 
+function filterActiveReviewHistory(history: ReviewDecisionHistoryEntry[], activeDecisions: ReviewDecision[]) {
+  const activeMatchIds = new Set(activeDecisions.map((decision) => decision.matchId));
+  return history.flatMap((entry) => {
+    const applied = entry.applied.filter((decision) => activeMatchIds.has(decision.matchId));
+    const replaced = entry.replaced.filter((decision) => activeMatchIds.has(decision.matchId));
+    if (!applied.length && !replaced.length) return [];
+    return [{ ...entry, applied, replaced, matchIds: entry.matchIds.filter((id) => activeMatchIds.has(id)) }];
+  });
+}
+
+function basename(path: string) {
+  return path.replace(/\\/g, "/").split("/").filter(Boolean).pop() || path;
+}
+
+function ratioFromUnknown(value: unknown) {
+  return typeof value === "number" && Number.isFinite(value) ? `${Math.round(value * 100)}%` : "0%";
+}
+
+async function loadSidecarProjectRecords(config: { baseUrl: string; token: string }, project: string) {
+  const records: ProjectRecord[] = [];
+  for (const status of ["completed", "skipped", "failed", "pending", "running"] as BatchItem["status"][]) {
+    const file = await readProjectSidecarFileOptional(config, project, `run_state/${status}.jsonl`);
+    if (!file) continue;
+    records.push(...parseJsonl<ProjectRecord>(file.content));
+  }
+  return records;
+}
+
+function recordsToBatchItems(records: ProjectRecord[]): BatchItem[] {
+  return records.map((record, index) => {
+    const entry = record.entry ?? {
+      image_id: record.image_id,
+      path: record.path,
+    };
+    const status = normalizeBatchStatus(record.status);
+    const error = typeof record.error === "string" ? record.error : record.error?.message;
+    return {
+      id: `${safeFileName(entry.image_id)}_${index}`,
+      entry,
+      status,
+      attempts: Number(record.attempts) || 0,
+      sourceHash: record.source_image_sha256 || entry.source_image_sha256,
+      inferenceHash: record.inference_image_sha256 || record.result?.image?.inference_image_sha256,
+      result: record.result ?? undefined,
+      error,
+    };
+  });
+}
+
+function normalizeBatchStatus(value: unknown): BatchItem["status"] {
+  if (value === "running") return "pending";
+  if (value === "completed" || value === "failed" || value === "skipped" || value === "pending") return value;
+  return "pending";
+}
+
+function parseJsonl<T>(text: string): T[] {
+  return text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as T);
+}
+
 async function readReviewSnapshot(files: File[]): Promise<ReviewProjectSnapshot | null> {
   if (files.length !== 1) return null;
   const lower = files[0].name.toLowerCase();
@@ -1645,6 +2092,10 @@ async function readReviewSnapshot(files: File[]): Promise<ReviewProjectSnapshot 
   } else {
     return null;
   }
+  return reviewSnapshotFromText(text);
+}
+
+function reviewSnapshotFromText(text: string): ReviewProjectSnapshot | null {
   const parsed = JSON.parse(text) as Partial<ReviewProjectSnapshot>;
   if (parsed.version !== "locate-anything-review-v0.1") return null;
   return {

@@ -7,6 +7,7 @@ import {
   buildReviewReport,
   computeEvaluation,
   createReviewSnapshot,
+  filterActiveReviewDecisions,
   type EvalLabelFile,
   type EvalShape,
 } from "./evaluation";
@@ -62,6 +63,24 @@ describe("review workflow smoke", () => {
 
     expect(snapshot.iouThreshold).toBe(0.6);
     expect(snapshot.qualityPolicy).toEqual({ autoAcceptIou: 0.82, minBoxArea: 128 });
+  });
+
+  it("excludes stale decisions from reviewed totals and reports", () => {
+    const staleDecision = {
+      id: "stale",
+      matchId: "tp:missing_gt:missing_pred",
+      imageId: "img",
+      type: "keep_manual" as const,
+      gtId: "missing_gt",
+      predId: "missing_pred",
+      createdAt: "2026-06-12T00:00:00.000Z",
+    };
+    const evaluation = computeEvaluation([labelFile([])], [batchItem([])], 0.5, [staleDecision]);
+    const report = buildReviewReport(evaluation, [staleDecision]);
+
+    expect(evaluation.totals.reviewed).toBe(0);
+    expect(filterActiveReviewDecisions([staleDecision], evaluation.matches)).toEqual([]);
+    expect(report.decisions).toEqual([]);
   });
 });
 

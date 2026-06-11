@@ -6,6 +6,8 @@ import { Table } from "@cloudflare/kumo/components/table";
 import { Tabs } from "@cloudflare/kumo/components/tabs";
 import {
   CheckCheck,
+  ChevronLeft,
+  ChevronRight,
   Download,
   FileCheck2,
   FolderOpen,
@@ -136,10 +138,27 @@ export function ReviewPage({
     () => matches.filter((match) => match.status === "tp" && match.iou >= qualityPolicy.autoAcceptIou && !match.decision),
     [matches, qualityPolicy.autoAcceptIou],
   );
+  const currentImageHighIouTpMatches = useMemo(
+    () => highIouTpMatches.filter((match) => match.imageId === currentImageId),
+    [currentImageId, highIouTpMatches],
+  );
+  const currentImageFpMatches = useMemo(
+    () => matches.filter((match) => match.imageId === currentImageId && match.status === "fp" && !match.decision),
+    [currentImageId, matches],
+  );
   const currentImageErrorCount = useMemo(
     () => filterMatches(matches, "current_errors", currentImageId).length,
     [currentImageId, matches],
   );
+
+  const selectImageByOffset = (offset: number) => {
+    if (!imageRows.length) return;
+    const currentIndex = Math.max(0, imageRows.findIndex((row) => row.imageId === currentImageId));
+    const nextIndex = Math.max(0, Math.min(imageRows.length - 1, currentIndex + offset));
+    const nextImageId = imageRows[nextIndex]?.imageId;
+    const nextMatch = matches.find((match) => match.imageId === nextImageId);
+    if (nextMatch) setSelectedMatchId(nextMatch.id);
+  };
 
   useEffect(() => {
     setVisibleLimit(MATCH_PAGE_SIZE);
@@ -149,13 +168,19 @@ export function ReviewPage({
     const handleKeyDown = (event: KeyboardEvent) => {
       if (!selectedMatch || isTypingTarget(event.target)) return;
       const type = shortcutDecision(event.key);
+      const nav = event.key.toLowerCase();
+      if (nav === "n" || nav === "p") {
+        event.preventDefault();
+        selectImageByOffset(nav === "n" ? 1 : -1);
+        return;
+      }
       if (!type || !canApplyDecision(selectedMatch, type)) return;
       event.preventDefault();
       onDecision(selectedMatch, type);
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [onDecision, selectedMatch]);
+  }, [currentImageId, imageRows, matches, onDecision, selectedMatch]);
 
   useEffect(() => {
     if (!selectedMatch && selectedMatchId) return;
@@ -266,6 +291,46 @@ export function ReviewPage({
               onClick={() => onBatchDecision(highIouTpMatches, "keep_manual")}
             >
               Accept high IoU
+            </Button>
+            <Button
+              size="sm"
+              variant="secondary"
+              icon={<CheckCheck size={14} />}
+              disabled={!currentImageHighIouTpMatches.length}
+              onClick={() => onBatchDecision(currentImageHighIouTpMatches, "keep_manual")}
+            >
+              Accept image TP
+            </Button>
+            <Button
+              size="sm"
+              variant="secondary-destructive"
+              icon={<XCircle size={14} />}
+              disabled={!currentImageFpMatches.length}
+              onClick={() => onBatchDecision(currentImageFpMatches, "reject_model")}
+            >
+              Reject image FP
+            </Button>
+            <Button
+              size="sm"
+              variant="secondary"
+              shape="square"
+              aria-label="Previous image"
+              title="Previous image (p)"
+              disabled={!imageRows.length}
+              onClick={() => selectImageByOffset(-1)}
+            >
+              <ChevronLeft size={14} />
+            </Button>
+            <Button
+              size="sm"
+              variant="secondary"
+              shape="square"
+              aria-label="Next image"
+              title="Next image (n)"
+              disabled={!imageRows.length}
+              onClick={() => selectImageByOffset(1)}
+            >
+              <ChevronRight size={14} />
             </Button>
             <Button
               size="sm"
@@ -552,7 +617,7 @@ export function ReviewPage({
           <h2>Import</h2>
           <span className="shortcut-hint">
             <Keyboard size={13} />
-            1 keep / 2 accept / 3 replace / 4 reject
+            1 keep / 2 accept / 3 replace / 4 reject / n next / p prev
           </span>
           <span>{importSummary ? `${importSummary.shapes} shapes / ${importSummary.issues.length} issues` : ""}</span>
         </div>

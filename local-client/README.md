@@ -88,13 +88,17 @@ Start a small stdlib HTTP service for local project save/load integration:
 PYTHONPATH=local-client python3 -m la_batch.cli project-server \
   --root ./runs \
   --host 127.0.0.1 \
-  --port 8765
+  --port 8765 \
+  --allow-origin http://localhost:5173
 ```
+
+The service prints a JSON line containing the generated token. Paste that token into the Web client's Projects page. You can also pin it explicitly with `--token`.
 
 Useful endpoints:
 
 ```text
 GET  /health
+GET  /projects
 GET  /project?project=demo
 GET  /project/file?project=demo&file=project.json
 POST /project/save
@@ -110,3 +114,5 @@ POST /project/save
   ]
 }
 ```
+
+All HTTP endpoints require `Authorization: Bearer <token>` or `X-LA-Project-Token`. Browser requests are only accepted from configured `--allow-origin` values.

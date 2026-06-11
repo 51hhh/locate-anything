@@ -376,6 +376,49 @@ h3 {
   align-items: end;
 }
 
+.project-config-grid {
+  display: grid;
+  grid-template-columns: minmax(220px, 1.2fr) minmax(180px, 0.8fr) minmax(160px, 0.8fr);
+  gap: 12px;
+  align-items: end;
+}
+
+.project-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) minmax(320px, 0.8fr);
+  gap: 14px;
+  align-items: start;
+}
+
+.project-table {
+  max-height: 420px;
+}
+
+.project-summary-list {
+  display: grid;
+  gap: 8px;
+}
+
+.project-summary-list div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 30px;
+  border-bottom: 1px solid #ececec;
+  color: #666;
+  font-size: 12px;
+}
+
+.project-summary-list div:last-child {
+  border-bottom: 0;
+}
+
+.project-summary-list strong {
+  color: #171717;
+  font-size: 13px;
+}
+
 .review-report-grid {
   display: grid;
   grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr) minmax(220px, 0.7fr);
@@ -1045,6 +1088,11 @@ code {
   }
 
   .review-report-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .project-config-grid,
+  .project-grid {
     grid-template-columns: 1fr;
   }
 

@@ -57,6 +57,8 @@ def main(argv: list[str] | None = None) -> int:
     project_server.add_argument("--root", type=Path, default=Path.cwd(), help="Project root directory")
     project_server.add_argument("--host", default="127.0.0.1")
     project_server.add_argument("--port", type=positive_int, default=8765)
+    project_server.add_argument("--token", help="Bearer token required by browser clients. Generated when omitted.")
+    project_server.add_argument("--allow-origin", action="append", default=[], help="Allowed browser origin. May be repeated or comma-separated.")
     project_server.set_defaults(func=cmd_project_server)
 
     args = parser.parse_args(argv)
@@ -276,9 +278,15 @@ def cmd_smoke(args: argparse.Namespace) -> int:
 
 
 def cmd_project_server(args: argparse.Namespace) -> int:
-    from .project_server import serve_project_api
+    from .project_server import parse_allowed_origins, serve_project_api
 
-    serve_project_api(args.root, args.host, args.port)
+    serve_project_api(
+        args.root,
+        args.host,
+        args.port,
+        token=args.token,
+        allowed_origins=parse_allowed_origins(args.allow_origin),
+    )
     return 0
 
 

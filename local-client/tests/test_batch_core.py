@@ -3,16 +3,27 @@ from __future__ import annotations
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import json
+import threading
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 from unittest.mock import patch
 
 from la_batch.api import LocateApiError
 from la_batch.cli import main
 from la_batch.exporters import export_all
 from la_batch.manifest import entries_from_images, load_manifest, read_jsonl, resolve_image_path
-from la_batch.project_server import ProjectServiceError, summarize_project, write_project_files
+from la_batch.project_server import (
+    ProjectServiceError,
+    is_authorized,
+    is_origin_allowed,
+    list_projects,
+    make_handler,
+    summarize_project,
+    write_project_files,
+)
 from la_batch.state import init_project, make_record, save_state
 
 
@@ -335,6 +346,7 @@ class BatchCoreTest(unittest.TestCase):
             self.assertEqual(summary["manifest_count"], 1)
             self.assertEqual(summary["review"]["manual_label_files"], 1)
             self.assertEqual(summary["review"]["quality_policy"], {"autoAcceptIou": 0.8, "minBoxArea": 64})
+            self.assertEqual([project["name"] for project in list_projects(root)], ["demo"])
 
     def test_project_server_rejects_path_traversal(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -344,7 +356,47 @@ class BatchCoreTest(unittest.TestCase):
             with self.assertRaises(ProjectServiceError):
                 write_project_files(root, "demo", [{"path": "/", "content": "bad"}])
             with self.assertRaises(ProjectServiceError):
+                write_project_files(root, "demo", [{"path": "notes.txt", "content": "bad"}])
+            with self.assertRaises(ProjectServiceError):
+                write_project_files(root, ".", [{"path": "project.json", "content": "{}"}])
+            with self.assertRaises(ProjectServiceError):
                 write_project_files(root, "../outside", [{"path": "project.json", "content": "{}"}])
+            with self.assertRaises(ProjectServiceError):
+                write_project_files(root, "demo/..", [{"path": "project.json", "content": "{}"}])
+
+    def test_project_server_auth_and_origin_helpers(self) -> None:
+        self.assertTrue(is_origin_allowed("http://localhost:5173", ("http://localhost:5173",)))
+        self.assertFalse(is_origin_allowed("https://example.test", ("http://localhost:5173",)))
+        self.assertTrue(is_authorized({"Authorization": "Bearer secret"}, "secret"))
+        self.assertTrue(is_authorized({"X-LA-Project-Token": "secret"}, "secret"))
+        self.assertFalse(is_authorized({"Authorization": "Bearer wrong"}, "secret"))
+
+    def test_project_server_http_requires_token(self) -> None:
+        from http.server import ThreadingHTTPServer
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            handler = make_handler(root, "secret", ("http://localhost:5173",))
+            try:
+                server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+            except PermissionError as exc:
+                self.skipTest(f"local sockets are unavailable: {exc}")
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            url = f"http://127.0.0.1:{server.server_port}/health"
+            try:
+                request = Request(url, headers={"Origin": "http://localhost:5173", "Authorization": "Bearer secret"})
+                with urlopen(request, timeout=5) as response:
+                    payload = json.loads(response.read().decode("utf-8"))
+                self.assertEqual(payload["status"], "ok")
+
+                with self.assertRaises(HTTPError) as ctx:
+                    urlopen(Request(url, headers={"Origin": "http://localhost:5173"}), timeout=5)
+                self.assertEqual(ctx.exception.code, 401)
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=5)
 
 
 if __name__ == "__main__":
