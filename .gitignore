@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+
+client/node_modules/
+client/dist/
+
+locate-anything-inference/logs/*
+!locate-anything-inference/logs/.gitkeep
+
+.DS_Store

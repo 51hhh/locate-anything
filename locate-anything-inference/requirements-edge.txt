@@ -1,0 +1,21 @@
+# Python deps for LocateAnything-3B inference on Jetson AGX Orin.
+# torch / torchvision are installed separately from the Jetson index
+# (pypi.jetson-ai-lab.io/jp6/cu126) and MUST NOT be reinstalled from PyPI.
+# "spaces" (HF ZeroGPU) and training-only deps (deepspeed, liger_kernel,
+# magi) are intentionally excluded.
+transformers==4.57.1
+tokenizers==0.22.0
+accelerate==1.5.2
+huggingface_hub
+safetensors
+sentencepiece==0.2.0
+einops
+einops-exts
+timm>=1.0.11
+fastapi
+uvicorn[standard]
+python-multipart
+pillow
+requests
+numpy
+gradio
