@@ -325,6 +325,22 @@ h2 {
   width: 120px;
 }
 
+.review-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.shortcut-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: #666;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
 .import-summary {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));

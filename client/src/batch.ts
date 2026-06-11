@@ -109,8 +109,18 @@ export function buildPredictionsJsonl(items: BatchItem[]) {
     .map((item) =>
       JSON.stringify({
         image_id: item.entry.image_id,
+        path: item.entry.path,
         request_id: item.result?.request_id,
         status: item.result?.status,
+        image: {
+          path: item.entry.path,
+          width: item.result?.image.width ?? item.entry.width,
+          height: item.result?.image.height ?? item.entry.height,
+          source_width: item.result?.image.source_width ?? item.entry.width,
+          source_height: item.result?.image.source_height ?? item.entry.height,
+          inference_width: item.result?.image.inference_width,
+          inference_height: item.result?.image.inference_height,
+        },
         source_image_sha256: item.sourceHash || item.entry.source_image_sha256,
         inference_image_sha256: item.inferenceHash || item.result?.image.inference_image_sha256,
         detections: item.result?.detections ?? [],

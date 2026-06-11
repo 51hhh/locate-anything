@@ -40,7 +40,9 @@ import {
 } from "./batch";
 import {
   buildDecision,
+  buildCategorySummary,
   buildFinalLabelFiles,
+  buildMatchRows,
   buildReviewReport,
   computeEvaluation,
   createReviewSnapshot,
@@ -55,6 +57,7 @@ import {
   type ReviewProjectSnapshot,
 } from "./evaluation";
 import { ReviewPage } from "./ReviewPage";
+import { clearStoredReviewState, loadStoredReviewState, saveStoredReviewState } from "./reviewStore";
 import type {
   CapabilitiesResponse,
   DecodingMode,
@@ -71,7 +74,6 @@ const TASKS: TaskName[] = ["Detection", "Grounding", "OCR", "GUI", "Pointing"];
 const MODES: DecodingMode[] = ["fast", "hybrid", "slow"];
 const RETRY_DELAYS_MS = [2000, 5000, 10000];
 const IMAGE_EXTENSIONS = new Set([".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"]);
-const REVIEW_STORAGE_KEY = "la.review.v1";
 
 type PageKey = "infer" | "queue" | "review";
 type QueueView = "all" | "processing" | "pending" | "completed" | "failed";
@@ -148,9 +150,10 @@ export function App() {
   const [queueView, setQueueView] = useState<QueueView>("all");
   const [historyItems, setHistoryItems] = useState<HistoryEntry[]>([]);
   const [selectedQueueItemId, setSelectedQueueItemId] = useState<string | null>(null);
-  const [manualLabels, setManualLabels] = useState<EvalLabelFile[]>(() => loadReviewState().manualLabels);
-  const [reviewDecisions, setReviewDecisions] = useState<ReviewDecision[]>(() => loadReviewState().decisions);
-  const [iouThreshold, setIouThreshold] = useState(() => loadReviewState().iouThreshold);
+  const [manualLabels, setManualLabels] = useState<EvalLabelFile[]>([]);
+  const [reviewDecisions, setReviewDecisions] = useState<ReviewDecision[]>([]);
+  const [iouThreshold, setIouThreshold] = useState(0.5);
+  const [reviewStoreLoaded, setReviewStoreLoaded] = useState(false);
   const [importSummary, setImportSummary] = useState<ImportSummary | null>(null);
   const [selectedReviewMatchId, setSelectedReviewMatchId] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -187,15 +190,40 @@ export function App() {
   }, [server]);
 
   useEffect(() => {
-    localStorage.setItem(
-      REVIEW_STORAGE_KEY,
-      JSON.stringify({
+    let cancelled = false;
+    void loadStoredReviewState()
+      .then((stored) => {
+        if (cancelled) return;
+        setManualLabels(stored.manualLabels);
+        setReviewDecisions(stored.decisions);
+        setIouThreshold(stored.iouThreshold);
+        setReviewStoreLoaded(true);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setError(errorMessage(err));
+        setStatus("Review project load failed");
+        setReviewStoreLoaded(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!reviewStoreLoaded) return;
+    const handle = window.setTimeout(() => {
+      void saveStoredReviewState({
         manualLabels,
         decisions: reviewDecisions,
         iouThreshold,
-      }),
-    );
-  }, [manualLabels, reviewDecisions, iouThreshold]);
+      }).catch((err) => {
+        setError(errorMessage(err));
+        setStatus("Review project save failed");
+      });
+    }, 250);
+    return () => window.clearTimeout(handle);
+  }, [iouThreshold, manualLabels, reviewDecisions, reviewStoreLoaded]);
 
   useEffect(() => {
     if (!selectedFile) {
@@ -545,17 +573,37 @@ export function App() {
     setReviewDecisions((items) => [decision, ...items.filter((item) => item.matchId !== match.id)]);
   };
 
+  const setReviewDecisionsForMatches = (matches: EvalMatch[], type: ReviewDecisionType) => {
+    if (!matches.length) return;
+    const nextDecisions = matches.map((match) => buildDecision(match, type));
+    const nextMatchIds = new Set(nextDecisions.map((decision) => decision.matchId));
+    setReviewDecisions((items) => [
+      ...nextDecisions,
+      ...items.filter((item) => !nextMatchIds.has(item.matchId)),
+    ]);
+    setStatus(`${nextDecisions.length} review decisions applied`);
+  };
+
   const clearManualLabels = () => {
     setManualLabels([]);
     setReviewDecisions([]);
     setImportSummary(null);
     setSelectedReviewMatchId(null);
+    void clearStoredReviewState();
     setStatus("Review cleared");
   };
 
   const exportReviewReport = () => {
     const report = buildReviewReport(evaluation, reviewDecisions);
     downloadBlob("locate-anything-eval-report.json", JSON.stringify(report, null, 2), "application/json");
+  };
+
+  const exportReviewMatches = () => {
+    downloadBlob("matches.jsonl", serializeJsonl(buildMatchRows(evaluation.matches)), "application/x-ndjson");
+  };
+
+  const exportCategorySummary = () => {
+    downloadBlob("category_summary.json", JSON.stringify(buildCategorySummary(evaluation.matches), null, 2), "application/json");
   };
 
   const exportFinalLabels = async () => {
@@ -567,6 +615,8 @@ export function App() {
     }
     zip.file("review/decisions.jsonl", serializeJsonl(reviewDecisions));
     zip.file("eval/report.json", JSON.stringify(buildReviewReport(evaluation, reviewDecisions), null, 2));
+    zip.file("eval/matches.jsonl", serializeJsonl(buildMatchRows(evaluation.matches)));
+    zip.file("eval/category_summary.json", JSON.stringify(buildCategorySummary(evaluation.matches), null, 2));
     const blob = await zip.generateAsync({ type: "blob" });
     downloadBlob("locate-anything-final-labels.zip", blob, "application/zip");
   };
@@ -751,7 +801,7 @@ export function App() {
           ref={manualLabelInputRef}
           className="hidden-file"
           type="file"
-          accept=".json,.jsonl,.ndjson,application/json"
+          accept=".json,.jsonl,.ndjson,.xml,.txt,.yaml,.yml,application/json,text/xml,text/plain,text/yaml"
           multiple
           onChange={(event) => void handleManualLabelFiles(event.currentTarget.files)}
         />
@@ -1099,9 +1149,12 @@ export function App() {
             onImportLabels={() => manualLabelInputRef.current?.click()}
             onSaveProject={() => void saveReviewProject()}
             onExportReport={exportReviewReport}
+            onExportMatches={exportReviewMatches}
+            onExportCategorySummary={exportCategorySummary}
             onExportFinal={() => void exportFinalLabels()}
             onClearManual={clearManualLabels}
             onDecision={setReviewDecision}
+            onBatchDecision={setReviewDecisionsForMatches}
           />
         )}
       </section>
@@ -1473,29 +1526,6 @@ function isImageFile(file: File) {
   return [...IMAGE_EXTENSIONS].some((ext) => lower.endsWith(ext));
 }
 
-function loadReviewState(): {
-  manualLabels: EvalLabelFile[];
-  decisions: ReviewDecision[];
-  iouThreshold: number;
-} {
-  try {
-    const raw = localStorage.getItem(REVIEW_STORAGE_KEY);
-    if (!raw) return { manualLabels: [], decisions: [], iouThreshold: 0.5 };
-    const parsed = JSON.parse(raw) as Partial<{
-      manualLabels: EvalLabelFile[];
-      decisions: ReviewDecision[];
-      iouThreshold: number;
-    }>;
-    return {
-      manualLabels: Array.isArray(parsed.manualLabels) ? parsed.manualLabels : [],
-      decisions: Array.isArray(parsed.decisions) ? parsed.decisions : [],
-      iouThreshold: typeof parsed.iouThreshold === "number" ? parsed.iouThreshold : 0.5,
-    };
-  } catch {
-    return { manualLabels: [], decisions: [], iouThreshold: 0.5 };
-  }
-}
-
 function mergeManualLabels(current: EvalLabelFile[], incoming: EvalLabelFile[]) {
   const merged = new Map(current.map((file) => [file.imageId, { ...file, shapes: [...file.shapes] }]));
   for (const file of incoming) {
@@ -1521,20 +1551,8 @@ async function readReviewSnapshot(files: File[]): Promise<ReviewProjectSnapshot 
 async function writeReviewProject(root: FileSystemDirectoryHandleLike, snapshot: ReviewProjectSnapshot) {
   await writeTextFile(root, "project.json", JSON.stringify(snapshot, null, 2));
   await writeTextFile(root, "eval/report.json", JSON.stringify(buildReviewReport(snapshot.evaluation, snapshot.decisions), null, 2));
-  await writeTextFile(
-    root,
-    "eval/matches.jsonl",
-    serializeJsonl(snapshot.evaluation.matches.map((match) => ({
-      id: match.id,
-      image_id: match.imageId,
-      label: match.label,
-      status: match.status,
-      iou: match.iou,
-      gt_id: match.gt?.id,
-      pred_id: match.pred?.id,
-      decision: match.decision?.type,
-    }))),
-  );
+  await writeTextFile(root, "eval/matches.jsonl", serializeJsonl(buildMatchRows(snapshot.evaluation.matches)));
+  await writeTextFile(root, "eval/category_summary.json", JSON.stringify(buildCategorySummary(snapshot.evaluation.matches), null, 2));
   await writeTextFile(root, "review/decisions.jsonl", serializeJsonl(snapshot.decisions));
   for (const file of snapshot.manualLabels) {
     await writeTextFile(root, `manual_labels/xany/${safeFileName(file.imageId)}.json`, JSON.stringify(labelFileToXAny(file), null, 2));

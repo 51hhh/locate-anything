@@ -8,6 +8,8 @@ import {
   Download,
   FileCheck2,
   FolderOpen,
+  Keyboard,
+  ListFilter,
   Save,
   Upload,
   XCircle,
@@ -21,7 +23,7 @@ import type {
   ReviewDecisionType,
 } from "./evaluation";
 
-type ReviewView = "all" | "needs_review" | "matched" | "fp" | "fn" | "conflicts" | "reviewed";
+type ReviewView = "all" | "needs_review" | "current_errors" | "matched" | "fp" | "fn" | "conflicts" | "reviewed";
 
 export function ReviewPage({
   batchItems,
@@ -36,9 +38,12 @@ export function ReviewPage({
   onImportLabels,
   onSaveProject,
   onExportReport,
+  onExportMatches,
+  onExportCategorySummary,
   onExportFinal,
   onClearManual,
   onDecision,
+  onBatchDecision,
 }: {
   batchItems: BatchItem[];
   manualLabels: EvalLabelFile[];
@@ -52,20 +57,48 @@ export function ReviewPage({
   onImportLabels: () => void;
   onSaveProject: () => void;
   onExportReport: () => void;
+  onExportMatches: () => void;
+  onExportCategorySummary: () => void;
   onExportFinal: () => void;
   onClearManual: () => void;
   onDecision: (match: EvalMatch, type: ReviewDecisionType) => void;
+  onBatchDecision: (matches: EvalMatch[], type: ReviewDecisionType) => void;
 }) {
   const [view, setView] = useState<ReviewView>("needs_review");
-  const visibleMatches = useMemo(() => filterMatches(matches, view), [matches, view]);
+  const anchorMatch = useMemo(
+    () => matches.find((match) => match.id === selectedMatchId) ?? null,
+    [matches, selectedMatchId],
+  );
+  const currentImageId = anchorMatch?.imageId ?? null;
+  const visibleMatches = useMemo(() => filterMatches(matches, view, currentImageId), [currentImageId, matches, view]);
   const selectedMatch = useMemo(
-    () => matches.find((match) => match.id === selectedMatchId) ?? visibleMatches[0] ?? matches[0] ?? null,
-    [matches, selectedMatchId, visibleMatches],
+    () => visibleMatches.find((match) => match.id === selectedMatchId) ?? visibleMatches[0] ?? anchorMatch ?? matches[0] ?? null,
+    [anchorMatch, matches, selectedMatchId, visibleMatches],
+  );
+  const highIouTpMatches = useMemo(
+    () => matches.filter((match) => match.status === "tp" && match.iou >= 0.75 && !match.decision),
+    [matches],
+  );
+  const currentImageErrorCount = useMemo(
+    () => filterMatches(matches, "current_errors", currentImageId).length,
+    [currentImageId, matches],
   );
 
   useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (!selectedMatch || isTypingTarget(event.target)) return;
+      const type = shortcutDecision(event.key);
+      if (!type || !canApplyDecision(selectedMatch, type)) return;
+      event.preventDefault();
+      onDecision(selectedMatch, type);
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [onDecision, selectedMatch]);
+
+  useEffect(() => {
     if (!selectedMatch && selectedMatchId) return;
-    if (!selectedMatchId && selectedMatch) {
+    if (selectedMatch && selectedMatch.id !== selectedMatchId) {
       setSelectedMatchId(selectedMatch.id);
     }
   }, [selectedMatch, selectedMatchId, setSelectedMatchId]);
@@ -73,9 +106,10 @@ export function ReviewPage({
   const reviewTabs = [
     { value: "all", label: `All ${matches.length}` },
     { value: "needs_review", label: `Review ${needsReviewCount(matches)}` },
+    { value: "current_errors", label: `Image errors ${currentImageErrorCount}` },
     { value: "matched", label: `Matched ${totals.tp}` },
-    { value: "fp", label: `FP ${totals.fp}` },
-    { value: "fn", label: `FN ${totals.fn}` },
+    { value: "fp", label: `FP ${totals.unmatchedFp}` },
+    { value: "fn", label: `FN ${totals.unmatchedFn}` },
     { value: "conflicts", label: `Conflict ${totals.conflicts}` },
     { value: "reviewed", label: `Reviewed ${totals.reviewed}` },
   ];
@@ -97,6 +131,12 @@ export function ReviewPage({
           <Button size="sm" variant="secondary" icon={<Download size={14} />} disabled={!matches.length} onClick={onExportReport}>
             Report
           </Button>
+          <Button size="sm" variant="secondary" icon={<Download size={14} />} disabled={!matches.length} onClick={onExportMatches}>
+            Matches
+          </Button>
+          <Button size="sm" variant="secondary" icon={<Download size={14} />} disabled={!matches.length} onClick={onExportCategorySummary}>
+            Categories
+          </Button>
           <Button size="sm" variant="primary" icon={<FileCheck2 size={14} />} disabled={!manualLabels.length} onClick={onExportFinal}>
             Final labels
           </Button>
@@ -110,8 +150,8 @@ export function ReviewPage({
         <Metric label="manual" value={totals.manualShapes} />
         <Metric label="model" value={totals.modelShapes} />
         <Metric label="TP" value={totals.tp} />
-        <Metric label="FP" value={totals.fp} />
-        <Metric label="FN" value={totals.fn} />
+        <Metric label="strict FP" value={totals.fp} />
+        <Metric label="strict FN" value={totals.fn} />
         <Metric label="conflict" value={totals.conflicts} />
         <Metric label="precision" value={formatRatio(totals.precision)} />
         <Metric label="recall" value={formatRatio(totals.recall)} />
@@ -136,6 +176,27 @@ export function ReviewPage({
               value={iouThreshold}
               onChange={(event) => setIouThreshold(clampThreshold(Number(event.currentTarget.value)))}
             />
+          </div>
+          <div className="review-toolbar">
+            <Button
+              size="sm"
+              variant="secondary"
+              icon={<CheckCheck size={14} />}
+              disabled={!highIouTpMatches.length}
+              title="Mark TP with IoU >= 0.75 as reviewed"
+              onClick={() => onBatchDecision(highIouTpMatches, "keep_manual")}
+            >
+              Accept high IoU
+            </Button>
+            <Button
+              size="sm"
+              variant="secondary"
+              icon={<ListFilter size={14} />}
+              disabled={!selectedMatch}
+              onClick={() => setView("current_errors")}
+            >
+              Image errors
+            </Button>
           </div>
         </div>
 
@@ -196,6 +257,10 @@ export function ReviewPage({
       <section className="queue-section">
         <div className="queue-section-head">
           <h2>Import</h2>
+          <span className="shortcut-hint">
+            <Keyboard size={13} />
+            1 keep / 2 accept / 3 replace / 4 reject
+          </span>
           <span>{importSummary ? `${importSummary.shapes} shapes / ${importSummary.issues.length} issues` : ""}</span>
         </div>
         <div className="import-summary">
@@ -361,13 +426,19 @@ function Metric({ label, value }: { label: string; value: string | number }) {
   );
 }
 
-function filterMatches(matches: EvalMatch[], view: ReviewView) {
+function filterMatches(matches: EvalMatch[], view: ReviewView, currentImageId?: string | null) {
   if (view === "all") return matches;
   if (view === "matched") return matches.filter((match) => match.status === "tp");
   if (view === "fp") return matches.filter((match) => match.status === "fp");
   if (view === "fn") return matches.filter((match) => match.status === "fn");
   if (view === "conflicts") return matches.filter((match) => match.status === "label_conflict");
   if (view === "reviewed") return matches.filter((match) => match.decision);
+  if (view === "current_errors") {
+    return matches.filter((match) => {
+      const sameImage = currentImageId ? match.imageId === currentImageId : true;
+      return sameImage && match.status !== "tp";
+    });
+  }
   return matches.filter((match) => !match.decision && (match.status !== "tp" || match.iou < 0.75));
 }
 
@@ -394,6 +465,28 @@ function decisionLabel(type?: ReviewDecisionType) {
   if (type === "accept_model") return "accept model";
   if (type === "reject_model") return "reject model";
   return "replace manual";
+}
+
+function shortcutDecision(key: string): ReviewDecisionType | null {
+  if (key === "1") return "keep_manual";
+  if (key === "2") return "accept_model";
+  if (key === "3") return "replace_manual";
+  if (key === "4") return "reject_model";
+  return null;
+}
+
+function canApplyDecision(match: EvalMatch, type: ReviewDecisionType) {
+  if (type === "keep_manual") return Boolean(match.gt);
+  if (type === "accept_model") return Boolean(match.pred);
+  if (type === "replace_manual") return Boolean(match.gt && match.pred);
+  if (type === "reject_model") return Boolean(match.pred);
+  return false;
+}
+
+function isTypingTarget(target: EventTarget | null) {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName.toLowerCase();
+  return tag === "input" || tag === "textarea" || tag === "select" || target.isContentEditable;
 }
 
 function formatRatio(value: number) {
