@@ -125,6 +125,45 @@ describe("evaluation matching", () => {
     expect(result.totals.precision).toBe(0);
     expect(result.totals.recall).toBe(0);
   });
+
+  it("applies category mapping before matching and reports threshold summaries", () => {
+    const manual = labelFile("img", [shape("gt_dog", "dog", [0, 0, 50, 50])]);
+    const result = computeEvaluation(
+      [manual],
+      [batchItem("img", [det("canine", [0, 0, 50, 50])])],
+      0.5,
+      [],
+      {
+        categoryMappings: [
+          { sourceLabel: "dog", targetLabel: "animal", categoryId: 0, action: "map" },
+          { sourceLabel: "canine", targetLabel: "animal", categoryId: 0, action: "map" },
+        ],
+      },
+    );
+
+    expect(result.totals.tp).toBe(1);
+    expect(result.totals.conflicts).toBe(0);
+    expect(result.thresholdSummary.map((item) => item.iou_threshold)).toEqual([0.5, 0.75, 0.9]);
+  });
+
+  it("ignores difficult/crowd/ignored regions for FP and FN accounting", () => {
+    const difficult = { ...shape("gt_difficult", "person", [0, 0, 50, 50]), difficult: true };
+    const ignored = { ...shape("gt_ignore", "car", [60, 60, 100, 100]), ignored: true };
+    const manual = labelFile("img", [difficult, ignored]);
+    const result = computeEvaluation(
+      [manual],
+      [batchItem("img", [det("person", [0, 0, 50, 50]), det("car", [60, 60, 100, 100])])],
+      0.5,
+      [],
+    );
+
+    expect(result.matches).toHaveLength(0);
+    expect(result.totals.fp).toBe(0);
+    expect(result.totals.fn).toBe(0);
+    expect(result.totals.ignoredPredictions).toBe(2);
+    expect(result.totals.difficultManual).toBe(1);
+    expect(result.totals.ignoredManual).toBe(1);
+  });
 });
 
 describe("final labels", () => {

@@ -247,6 +247,19 @@ h2 {
   gap: 10px;
 }
 
+.review-secondary-metrics {
+  grid-template-columns: repeat(8, minmax(0, 1fr));
+}
+
+.review-secondary-metrics div {
+  min-height: 58px;
+  padding: 10px;
+}
+
+.review-secondary-metrics strong {
+  font-size: 16px;
+}
+
 .review-detail-grid {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 420px;
@@ -330,6 +343,18 @@ h2 {
   flex-wrap: wrap;
   gap: 8px;
   margin-left: auto;
+}
+
+.category-map-table {
+  max-height: 320px;
+}
+
+.category-map-table [data-kumo-component="Input"] {
+  width: min(280px, 100%);
+}
+
+.conflict-table {
+  max-height: 260px;
 }
 
 .shortcut-hint {

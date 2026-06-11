@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { Button } from "@cloudflare/kumo/components/button";
+import { Checkbox } from "@cloudflare/kumo/components/checkbox";
 import { Input } from "@cloudflare/kumo/components/input";
 import { Table } from "@cloudflare/kumo/components/table";
 import { Tabs } from "@cloudflare/kumo/components/tabs";
@@ -10,28 +11,38 @@ import {
   FolderOpen,
   Keyboard,
   ListFilter,
+  RotateCcw,
   Save,
   Upload,
   XCircle,
 } from "lucide-react";
 import type { BatchItem } from "./batch";
 import type {
+  CategoryMappingEntry,
+  EvalConfusionCell,
   EvalLabelFile,
   EvalMatch,
+  EvalThresholdSummary,
   EvalTotals,
   ImportSummary,
+  ReviewDecisionHistoryEntry,
   ReviewDecisionType,
 } from "./evaluation";
 
-type ReviewView = "all" | "needs_review" | "current_errors" | "matched" | "fp" | "fn" | "conflicts" | "reviewed";
+type ReviewView = "all" | "images" | "needs_review" | "current_errors" | "matched" | "fp" | "fn" | "conflicts" | "reviewed";
+const MAX_RENDERED_MATCHES = 1000;
 
 export function ReviewPage({
   batchItems,
   manualLabels,
   matches,
   totals,
+  thresholdSummary,
+  confusionMatrix,
   iouThreshold,
   setIouThreshold,
+  categoryMappings,
+  reviewHistory,
   importSummary,
   selectedMatchId,
   setSelectedMatchId,
@@ -44,13 +55,20 @@ export function ReviewPage({
   onClearManual,
   onDecision,
   onBatchDecision,
+  onUndoDecision,
+  onCategoryMappingChange,
+  onResetCategoryMappings,
 }: {
   batchItems: BatchItem[];
   manualLabels: EvalLabelFile[];
   matches: EvalMatch[];
   totals: EvalTotals;
+  thresholdSummary: EvalThresholdSummary[];
+  confusionMatrix: EvalConfusionCell[];
   iouThreshold: number;
   setIouThreshold: (value: number) => void;
+  categoryMappings: CategoryMappingEntry[];
+  reviewHistory: ReviewDecisionHistoryEntry[];
   importSummary: ImportSummary | null;
   selectedMatchId: string | null;
   setSelectedMatchId: (id: string) => void;
@@ -63,6 +81,9 @@ export function ReviewPage({
   onClearManual: () => void;
   onDecision: (match: EvalMatch, type: ReviewDecisionType) => void;
   onBatchDecision: (matches: EvalMatch[], type: ReviewDecisionType) => void;
+  onUndoDecision: () => void;
+  onCategoryMappingChange: (sourceLabel: string, patch: Partial<CategoryMappingEntry>) => void;
+  onResetCategoryMappings: () => void;
 }) {
   const [view, setView] = useState<ReviewView>("needs_review");
   const anchorMatch = useMemo(
@@ -71,6 +92,7 @@ export function ReviewPage({
   );
   const currentImageId = anchorMatch?.imageId ?? null;
   const visibleMatches = useMemo(() => filterMatches(matches, view, currentImageId), [currentImageId, matches, view]);
+  const renderedMatches = useMemo(() => visibleMatches.slice(0, MAX_RENDERED_MATCHES), [visibleMatches]);
   const selectedMatch = useMemo(
     () => visibleMatches.find((match) => match.id === selectedMatchId) ?? visibleMatches[0] ?? anchorMatch ?? matches[0] ?? null,
     [anchorMatch, matches, selectedMatchId, visibleMatches],
@@ -105,6 +127,7 @@ export function ReviewPage({
 
   const reviewTabs = [
     { value: "all", label: `All ${matches.length}` },
+    { value: "images", label: `Images ${imageSummaries(matches).length}` },
     { value: "needs_review", label: `Review ${needsReviewCount(matches)}` },
     { value: "current_errors", label: `Image errors ${currentImageErrorCount}` },
     { value: "matched", label: `Matched ${totals.tp}` },
@@ -137,6 +160,9 @@ export function ReviewPage({
           <Button size="sm" variant="secondary" icon={<Download size={14} />} disabled={!matches.length} onClick={onExportCategorySummary}>
             Categories
           </Button>
+          <Button size="sm" variant="secondary" icon={<RotateCcw size={14} />} disabled={!reviewHistory.length} onClick={onUndoDecision}>
+            Undo
+          </Button>
           <Button size="sm" variant="primary" icon={<FileCheck2 size={14} />} disabled={!manualLabels.length} onClick={onExportFinal}>
             Final labels
           </Button>
@@ -155,6 +181,20 @@ export function ReviewPage({
         <Metric label="conflict" value={totals.conflicts} />
         <Metric label="precision" value={formatRatio(totals.precision)} />
         <Metric label="recall" value={formatRatio(totals.recall)} />
+      </div>
+
+      <div className="review-metrics review-secondary-metrics">
+        <Metric label="ignored GT" value={totals.ignoredManual} />
+        <Metric label="ignored pred" value={totals.ignoredPredictions} />
+        <Metric label="difficult" value={totals.difficultManual} />
+        <Metric label="crowd" value={totals.crowdManual} />
+        {thresholdSummary.slice(0, 4).map((item) => (
+          <Metric
+            key={item.iou_threshold}
+            label={`IoU ${item.iou_threshold}`}
+            value={`${item.tp}/${item.fp}/${item.fn}`}
+          />
+        ))}
       </div>
 
       <section className="queue-section">
@@ -201,6 +241,45 @@ export function ReviewPage({
         </div>
 
         <div className="review-detail-grid">
+          {view === "images" ? (
+          <div className="table-wrap review-table">
+            <Table>
+              <Table.Header variant="compact" sticky>
+                <Table.Row>
+                  <Table.Head>Image ID</Table.Head>
+                  <Table.Head>Items</Table.Head>
+                  <Table.Head>TP</Table.Head>
+                  <Table.Head>FP</Table.Head>
+                  <Table.Head>FN</Table.Head>
+                  <Table.Head>Conflict</Table.Head>
+                  <Table.Head>Review</Table.Head>
+                </Table.Row>
+              </Table.Header>
+              <Table.Body>
+                {imageSummaries(matches).map((summary) => (
+                  <Table.Row
+                    key={summary.imageId}
+                    className="queue-table-row"
+                    variant={selectedMatch?.imageId === summary.imageId ? "selected" : "default"}
+                    tabIndex={0}
+                    onClick={() => {
+                      const first = matches.find((match) => match.imageId === summary.imageId);
+                      if (first) setSelectedMatchId(first.id);
+                    }}
+                  >
+                    <Table.Cell>{summary.imageId}</Table.Cell>
+                    <Table.Cell>{summary.total}</Table.Cell>
+                    <Table.Cell>{summary.tp}</Table.Cell>
+                    <Table.Cell>{summary.fp}</Table.Cell>
+                    <Table.Cell>{summary.fn}</Table.Cell>
+                    <Table.Cell>{summary.conflicts}</Table.Cell>
+                    <Table.Cell>{summary.reviewed}</Table.Cell>
+                  </Table.Row>
+                ))}
+              </Table.Body>
+            </Table>
+          </div>
+          ) : (
           <div className="table-wrap review-table">
             <Table>
               <Table.Header variant="compact" sticky>
@@ -215,7 +294,7 @@ export function ReviewPage({
                 </Table.Row>
               </Table.Header>
               <Table.Body>
-                {visibleMatches.map((match) => (
+                {renderedMatches.map((match) => (
                   <Table.Row
                     key={match.id}
                     className="queue-table-row"
@@ -243,7 +322,11 @@ export function ReviewPage({
               </Table.Body>
             </Table>
             {!visibleMatches.length ? <div className="empty-result">No matches</div> : null}
+            {visibleMatches.length > renderedMatches.length ? (
+              <div className="empty-result">Showing first {renderedMatches.length} of {visibleMatches.length}</div>
+            ) : null}
           </div>
+          )}
 
           <ReviewPreview
             match={selectedMatch}
@@ -251,6 +334,85 @@ export function ReviewPage({
             batchItems={batchItems}
             onDecision={onDecision}
           />
+        </div>
+      </section>
+
+      <section className="queue-section">
+        <div className="queue-section-head">
+          <h2>Categories</h2>
+          <div className="batch-actions">
+            <Button size="sm" variant="secondary" onClick={onResetCategoryMappings}>
+              Reset mapping
+            </Button>
+          </div>
+        </div>
+        <div className="table-wrap category-map-table">
+          <Table>
+            <Table.Header variant="compact" sticky>
+              <Table.Row>
+                <Table.Head>Source</Table.Head>
+                <Table.Head>Target</Table.Head>
+                <Table.Head>ID</Table.Head>
+                <Table.Head>Ignore</Table.Head>
+              </Table.Row>
+            </Table.Header>
+            <Table.Body>
+              {categoryMappings.map((mapping) => (
+                <Table.Row key={mapping.sourceLabel}>
+                  <Table.Cell className="truncate-cell">{mapping.sourceLabel}</Table.Cell>
+                  <Table.Cell>
+                    <Input
+                      aria-label={`Target for ${mapping.sourceLabel}`}
+                      size="sm"
+                      value={mapping.targetLabel}
+                      disabled={mapping.action === "ignore"}
+                      onChange={(event) => onCategoryMappingChange(mapping.sourceLabel, { targetLabel: event.currentTarget.value })}
+                    />
+                  </Table.Cell>
+                  <Table.Cell>{mapping.categoryId}</Table.Cell>
+                  <Table.Cell>
+                    <Checkbox
+                      aria-label={`Ignore ${mapping.sourceLabel}`}
+                      checked={mapping.action === "ignore"}
+                      onCheckedChange={(checked) =>
+                        onCategoryMappingChange(mapping.sourceLabel, { action: checked ? "ignore" : "map" })}
+                    />
+                  </Table.Cell>
+                </Table.Row>
+              ))}
+            </Table.Body>
+          </Table>
+          {!categoryMappings.length ? <div className="empty-result">No categories</div> : null}
+        </div>
+      </section>
+
+      <section className="queue-section">
+        <div className="queue-section-head">
+          <h2>Conflict matrix</h2>
+          <span>{confusionMatrix.length} pairs</span>
+        </div>
+        <div className="table-wrap conflict-table">
+          <Table>
+            <Table.Header variant="compact" sticky>
+              <Table.Row>
+                <Table.Head>Manual</Table.Head>
+                <Table.Head>Model</Table.Head>
+                <Table.Head>Count</Table.Head>
+                <Table.Head>Mean IoU</Table.Head>
+              </Table.Row>
+            </Table.Header>
+            <Table.Body>
+              {confusionMatrix.slice(0, 24).map((cell) => (
+                <Table.Row key={`${cell.gt_label}:${cell.pred_label}`}>
+                  <Table.Cell className="truncate-cell">{cell.gt_label}</Table.Cell>
+                  <Table.Cell className="truncate-cell">{cell.pred_label}</Table.Cell>
+                  <Table.Cell>{cell.count}</Table.Cell>
+                  <Table.Cell>{cell.mean_iou.toFixed(3)}</Table.Cell>
+                </Table.Row>
+              ))}
+            </Table.Body>
+          </Table>
+          {!confusionMatrix.length ? <div className="empty-result">No label conflicts</div> : null}
         </div>
       </section>
 
@@ -428,6 +590,7 @@ function Metric({ label, value }: { label: string; value: string | number }) {
 
 function filterMatches(matches: EvalMatch[], view: ReviewView, currentImageId?: string | null) {
   if (view === "all") return matches;
+  if (view === "images") return matches;
   if (view === "matched") return matches.filter((match) => match.status === "tp");
   if (view === "fp") return matches.filter((match) => match.status === "fp");
   if (view === "fn") return matches.filter((match) => match.status === "fn");
@@ -444,6 +607,40 @@ function filterMatches(matches: EvalMatch[], view: ReviewView, currentImageId?: 
 
 function needsReviewCount(matches: EvalMatch[]) {
   return filterMatches(matches, "needs_review").length;
+}
+
+function imageSummaries(matches: EvalMatch[]) {
+  const summaries = new Map<string, {
+    imageId: string;
+    total: number;
+    tp: number;
+    fp: number;
+    fn: number;
+    conflicts: number;
+    reviewed: number;
+  }>();
+  for (const match of matches) {
+    const summary = summaries.get(match.imageId) ?? {
+      imageId: match.imageId,
+      total: 0,
+      tp: 0,
+      fp: 0,
+      fn: 0,
+      conflicts: 0,
+      reviewed: 0,
+    };
+    summary.total += 1;
+    if (match.status === "tp") summary.tp += 1;
+    if (match.status === "fp") summary.fp += 1;
+    if (match.status === "fn") summary.fn += 1;
+    if (match.status === "label_conflict") summary.conflicts += 1;
+    if (match.decision) summary.reviewed += 1;
+    summaries.set(match.imageId, summary);
+  }
+  return [...summaries.values()].sort((a, b) => {
+    const errorDelta = (b.fp + b.fn + b.conflicts) - (a.fp + a.fn + a.conflicts);
+    return errorDelta || a.imageId.localeCompare(b.imageId);
+  });
 }
 
 function findBatchItem(match: EvalMatch | null, batchItems: BatchItem[]) {

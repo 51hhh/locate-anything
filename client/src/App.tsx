@@ -28,6 +28,7 @@ import { getCapabilities, getHealth, inferImage, LocateApiError } from "./api";
 import {
   buildCategoriesYaml,
   buildCategoryRecords,
+  buildFailedJsonl,
   buildPredictionsJsonl,
   buildXAnyZip,
   downloadBlob,
@@ -39,6 +40,11 @@ import {
   type ManifestEntry,
 } from "./batch";
 import {
+  collectCategoryMappings,
+  resetCategoryMappings,
+  updateCategoryMapping,
+} from "./categoryMapping";
+import {
   buildDecision,
   buildCategorySummary,
   buildFinalLabelFiles,
@@ -49,13 +55,19 @@ import {
   importManualLabelFiles,
   labelFileToXAny,
   serializeJsonl,
+  type CategoryMappingEntry,
   type EvalLabelFile,
   type EvalMatch,
   type ImportSummary,
   type ReviewDecision,
+  type ReviewDecisionHistoryEntry,
   type ReviewDecisionType,
   type ReviewProjectSnapshot,
 } from "./evaluation";
+import {
+  buildDatasetExportFiles,
+  buildDatasetExportZip,
+} from "./exporters";
 import { ReviewPage } from "./ReviewPage";
 import { clearStoredReviewState, loadStoredReviewState, saveStoredReviewState } from "./reviewStore";
 import type {
@@ -152,6 +164,8 @@ export function App() {
   const [selectedQueueItemId, setSelectedQueueItemId] = useState<string | null>(null);
   const [manualLabels, setManualLabels] = useState<EvalLabelFile[]>([]);
   const [reviewDecisions, setReviewDecisions] = useState<ReviewDecision[]>([]);
+  const [reviewHistory, setReviewHistory] = useState<ReviewDecisionHistoryEntry[]>([]);
+  const [categoryMappings, setCategoryMappings] = useState<CategoryMappingEntry[]>([]);
   const [iouThreshold, setIouThreshold] = useState(0.5);
   const [reviewStoreLoaded, setReviewStoreLoaded] = useState(false);
   const [importSummary, setImportSummary] = useState<ImportSummary | null>(null);
@@ -196,6 +210,8 @@ export function App() {
         if (cancelled) return;
         setManualLabels(stored.manualLabels);
         setReviewDecisions(stored.decisions);
+        setReviewHistory(stored.decisionHistory);
+        setCategoryMappings(stored.categoryMappings);
         setIouThreshold(stored.iouThreshold);
         setReviewStoreLoaded(true);
       })
@@ -217,13 +233,15 @@ export function App() {
         manualLabels,
         decisions: reviewDecisions,
         iouThreshold,
+        categoryMappings,
+        decisionHistory: reviewHistory,
       }).catch((err) => {
         setError(errorMessage(err));
         setStatus("Review project save failed");
       });
     }, 250);
     return () => window.clearTimeout(handle);
-  }, [iouThreshold, manualLabels, reviewDecisions, reviewStoreLoaded]);
+  }, [categoryMappings, iouThreshold, manualLabels, reviewDecisions, reviewHistory, reviewStoreLoaded]);
 
   useEffect(() => {
     if (!selectedFile) {
@@ -541,6 +559,8 @@ export function App() {
       if (snapshot) {
         setManualLabels(snapshot.manualLabels);
         setReviewDecisions(snapshot.decisions);
+        setReviewHistory(snapshot.decisionHistory ?? []);
+        setCategoryMappings(snapshot.categoryMappings ?? []);
         setIouThreshold(snapshot.iouThreshold);
         setImportSummary({
           files: 1,
@@ -569,24 +589,54 @@ export function App() {
   };
 
   const setReviewDecision = (match: EvalMatch, type: ReviewDecisionType) => {
-    const decision = buildDecision(match, type);
-    setReviewDecisions((items) => [decision, ...items.filter((item) => item.matchId !== match.id)]);
+    applyReviewDecisions([match], type);
   };
 
   const setReviewDecisionsForMatches = (matches: EvalMatch[], type: ReviewDecisionType) => {
     if (!matches.length) return;
+    applyReviewDecisions(matches, type);
+  };
+
+  const applyReviewDecisions = (matches: EvalMatch[], type: ReviewDecisionType) => {
     const nextDecisions = matches.map((match) => buildDecision(match, type));
     const nextMatchIds = new Set(nextDecisions.map((decision) => decision.matchId));
-    setReviewDecisions((items) => [
+    const replaced = reviewDecisions.filter((item) => nextMatchIds.has(item.matchId));
+    setReviewDecisions([
       ...nextDecisions,
-      ...items.filter((item) => !nextMatchIds.has(item.matchId)),
+      ...reviewDecisions.filter((item) => !nextMatchIds.has(item.matchId)),
     ]);
+    setReviewHistory((history) => [
+      {
+        id: uniqueId(),
+        createdAt: new Date().toISOString(),
+        action: `${decisionLabel(type)} ${nextDecisions.length}`,
+        type,
+        matchIds: [...nextMatchIds],
+        applied: nextDecisions,
+        replaced,
+      },
+      ...history,
+    ].slice(0, 200));
     setStatus(`${nextDecisions.length} review decisions applied`);
+  };
+
+  const undoLastReviewDecision = () => {
+    const last = reviewHistory[0];
+    if (!last) return;
+    const appliedIds = new Set(last.applied.map((decision) => decision.matchId));
+    setReviewDecisions((items) => [
+      ...last.replaced,
+      ...items.filter((item) => !appliedIds.has(item.matchId)),
+    ]);
+    setReviewHistory((items) => items.slice(1));
+    setStatus(`Undo ${last.action}`);
   };
 
   const clearManualLabels = () => {
     setManualLabels([]);
     setReviewDecisions([]);
+    setReviewHistory([]);
+    setCategoryMappings([]);
     setImportSummary(null);
     setSelectedReviewMatchId(null);
     void clearStoredReviewState();
@@ -594,8 +644,7 @@ export function App() {
   };
 
   const exportReviewReport = () => {
-    const report = buildReviewReport(evaluation, reviewDecisions);
-    downloadBlob("locate-anything-eval-report.json", JSON.stringify(report, null, 2), "application/json");
+    downloadBlob("locate-anything-eval-report.json", JSON.stringify(reviewReport, null, 2), "application/json");
   };
 
   const exportReviewMatches = () => {
@@ -607,31 +656,31 @@ export function App() {
   };
 
   const exportFinalLabels = async () => {
-    const { default: JSZip } = await import("jszip");
-    const zip = new JSZip();
     const finalLabels = buildFinalLabelFiles(manualLabels, evaluation.matches);
-    for (const file of finalLabels) {
-      zip.file(`final_labels/${safeFileName(file.imageId)}.json`, JSON.stringify(labelFileToXAny(file), null, 2));
-    }
-    zip.file("review/decisions.jsonl", serializeJsonl(reviewDecisions));
-    zip.file("eval/report.json", JSON.stringify(buildReviewReport(evaluation, reviewDecisions), null, 2));
-    zip.file("eval/matches.jsonl", serializeJsonl(buildMatchRows(evaluation.matches)));
-    zip.file("eval/category_summary.json", JSON.stringify(buildCategorySummary(evaluation.matches), null, 2));
-    const blob = await zip.generateAsync({ type: "blob" });
+    const blob = await buildDatasetExportZip(finalLabels, categoryMappings);
     downloadBlob("locate-anything-final-labels.zip", blob, "application/zip");
   };
 
   const saveReviewProject = async () => {
-    const snapshot = createReviewSnapshot(iouThreshold, manualLabels, reviewDecisions, evaluation);
+    const snapshot = createReviewSnapshot(iouThreshold, manualLabels, reviewDecisions, evaluation, categoryMappings, reviewHistory);
     try {
       if ("showDirectoryPicker" in window) {
         const handle = await (window as WindowWithDirectoryPicker).showDirectoryPicker({ mode: "readwrite" });
-        await writeReviewProject(handle, snapshot);
+        await writeReviewProject(handle, snapshot, {
+          batchItems,
+          categoryMappings,
+          finalLabels: buildFinalLabelFiles(manualLabels, evaluation.matches),
+        });
         setStatus("Project saved");
         return;
       }
-      downloadBlob("locate-anything-review-project.json", JSON.stringify(snapshot, null, 2), "application/json");
-      setStatus("Project snapshot downloaded");
+      const blob = await buildReviewProjectZip(snapshot, {
+        batchItems,
+        categoryMappings,
+        finalLabels: buildFinalLabelFiles(manualLabels, evaluation.matches),
+      });
+      downloadBlob("locate-anything-review-project.zip", blob, "application/zip");
+      setStatus("Project archive downloaded");
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") return;
       setError(errorMessage(err));
@@ -667,9 +716,17 @@ export function App() {
   );
   const selectedVisibleQueueItemId = selectedVisibleQueueItem?.id ?? null;
   const evaluation = useMemo(
-    () => computeEvaluation(manualLabels, batchItems, iouThreshold, reviewDecisions),
-    [batchItems, iouThreshold, manualLabels, reviewDecisions],
+    () => computeEvaluation(manualLabels, batchItems, iouThreshold, reviewDecisions, { categoryMappings }),
+    [batchItems, categoryMappings, iouThreshold, manualLabels, reviewDecisions],
   );
+  const reviewReport = useMemo(
+    () => buildReviewReport(evaluation, reviewDecisions),
+    [evaluation, reviewDecisions],
+  );
+
+  useEffect(() => {
+    setCategoryMappings((current) => collectCategoryMappings(manualLabels, batchItems, current));
+  }, [batchItems, manualLabels]);
 
   useEffect(() => {
     if (!visibleQueueItems.length) return;
@@ -801,7 +858,7 @@ export function App() {
           ref={manualLabelInputRef}
           className="hidden-file"
           type="file"
-          accept=".json,.jsonl,.ndjson,.xml,.txt,.yaml,.yml,application/json,text/xml,text/plain,text/yaml"
+          accept=".json,.jsonl,.ndjson,.xml,.txt,.yaml,.yml,.zip,application/json,application/zip,text/xml,text/plain,text/yaml"
           multiple
           onChange={(event) => void handleManualLabelFiles(event.currentTarget.files)}
         />
@@ -1141,8 +1198,12 @@ export function App() {
             manualLabels={manualLabels}
             matches={evaluation.matches}
             totals={evaluation.totals}
+            thresholdSummary={evaluation.thresholdSummary}
+            confusionMatrix={reviewReport.confusion_matrix}
             iouThreshold={iouThreshold}
             setIouThreshold={setIouThreshold}
+            categoryMappings={categoryMappings}
+            reviewHistory={reviewHistory}
             importSummary={importSummary}
             selectedMatchId={selectedReviewMatchId}
             setSelectedMatchId={setSelectedReviewMatchId}
@@ -1155,6 +1216,10 @@ export function App() {
             onClearManual={clearManualLabels}
             onDecision={setReviewDecision}
             onBatchDecision={setReviewDecisionsForMatches}
+            onUndoDecision={undoLastReviewDecision}
+            onCategoryMappingChange={(sourceLabel, patch) =>
+              setCategoryMappings((items) => updateCategoryMapping(items, sourceLabel, patch))}
+            onResetCategoryMappings={() => setCategoryMappings(resetCategoryMappings(manualLabels, batchItems))}
           />
         )}
       </section>
@@ -1481,6 +1546,13 @@ function errorMessage(error: unknown) {
   return "Unknown error";
 }
 
+function decisionLabel(type: ReviewDecisionType) {
+  if (type === "keep_manual") return "keep manual";
+  if (type === "accept_model") return "accept model";
+  if (type === "reject_model") return "reject model";
+  return "replace manual";
+}
+
 function pointToPixel(
   point: { point_xy?: [number, number]; point_norm_1000: [number, number] },
   width: number,
@@ -1535,8 +1607,21 @@ function mergeManualLabels(current: EvalLabelFile[], incoming: EvalLabelFile[]) 
 }
 
 async function readReviewSnapshot(files: File[]): Promise<ReviewProjectSnapshot | null> {
-  if (files.length !== 1 || !files[0].name.toLowerCase().endsWith(".json")) return null;
-  const parsed = JSON.parse(await files[0].text()) as Partial<ReviewProjectSnapshot>;
+  if (files.length !== 1) return null;
+  const lower = files[0].name.toLowerCase();
+  let text = "";
+  if (lower.endsWith(".zip")) {
+    const { default: JSZip } = await import("jszip");
+    const zip = await JSZip.loadAsync(files[0]);
+    const projectFile = zip.file("project.json");
+    if (!projectFile) return null;
+    text = await projectFile.async("text");
+  } else if (lower.endsWith(".json")) {
+    text = await files[0].text();
+  } else {
+    return null;
+  }
+  const parsed = JSON.parse(text) as Partial<ReviewProjectSnapshot>;
   if (parsed.version !== "locate-anything-review-v0.1") return null;
   return {
     version: "locate-anything-review-v0.1",
@@ -1544,22 +1629,87 @@ async function readReviewSnapshot(files: File[]): Promise<ReviewProjectSnapshot 
     iouThreshold: typeof parsed.iouThreshold === "number" ? parsed.iouThreshold : 0.5,
     manualLabels: Array.isArray(parsed.manualLabels) ? parsed.manualLabels : [],
     decisions: Array.isArray(parsed.decisions) ? parsed.decisions : [],
+    decisionHistory: Array.isArray(parsed.decisionHistory) ? parsed.decisionHistory : [],
+    categoryMappings: Array.isArray(parsed.categoryMappings) ? parsed.categoryMappings : [],
     evaluation: parsed.evaluation ?? computeEvaluation([], [], 0.5, []),
   };
 }
 
-async function writeReviewProject(root: FileSystemDirectoryHandleLike, snapshot: ReviewProjectSnapshot) {
-  await writeTextFile(root, "project.json", JSON.stringify(snapshot, null, 2));
-  await writeTextFile(root, "eval/report.json", JSON.stringify(buildReviewReport(snapshot.evaluation, snapshot.decisions), null, 2));
-  await writeTextFile(root, "eval/matches.jsonl", serializeJsonl(buildMatchRows(snapshot.evaluation.matches)));
-  await writeTextFile(root, "eval/category_summary.json", JSON.stringify(buildCategorySummary(snapshot.evaluation.matches), null, 2));
-  await writeTextFile(root, "review/decisions.jsonl", serializeJsonl(snapshot.decisions));
+type ReviewProjectExportContext = {
+  batchItems: BatchItem[];
+  categoryMappings: CategoryMappingEntry[];
+  finalLabels: EvalLabelFile[];
+};
+
+async function writeReviewProject(
+  root: FileSystemDirectoryHandleLike,
+  snapshot: ReviewProjectSnapshot,
+  context: ReviewProjectExportContext,
+) {
+  for (const file of buildReviewProjectFiles(snapshot, context)) {
+    await writeTextFile(root, file.path, file.content);
+  }
+}
+
+async function buildReviewProjectZip(snapshot: ReviewProjectSnapshot, context: ReviewProjectExportContext) {
+  const { default: JSZip } = await import("jszip");
+  const zip = new JSZip();
+  for (const file of buildReviewProjectFiles(snapshot, context)) {
+    zip.file(file.path, file.content);
+  }
+  return zip.generateAsync({ type: "blob" });
+}
+
+function buildReviewProjectFiles(snapshot: ReviewProjectSnapshot, context: ReviewProjectExportContext) {
+  const report = buildReviewReport(snapshot.evaluation, snapshot.decisions);
+  const records = context.batchItems.map(batchItemToProjectRecord);
+  const files = [
+    { path: "project.json", content: `${JSON.stringify(snapshot, null, 2)}\n` },
+    { path: "manifest.jsonl", content: serializeJsonl(context.batchItems.map((item) => item.entry)) },
+    { path: "predictions.jsonl", content: `${buildPredictionsJsonl(context.batchItems)}\n` },
+    { path: "failed.jsonl", content: `${buildFailedJsonl(context.batchItems)}\n` },
+    { path: "eval/report.json", content: `${JSON.stringify(report, null, 2)}\n` },
+    { path: "eval/matches.jsonl", content: serializeJsonl(buildMatchRows(snapshot.evaluation.matches)) },
+    { path: "eval/category_summary.json", content: `${JSON.stringify(buildCategorySummary(snapshot.evaluation.matches), null, 2)}\n` },
+    { path: "review/decisions.jsonl", content: serializeJsonl(snapshot.decisions) },
+    { path: "review/decision_history.json", content: `${JSON.stringify(snapshot.decisionHistory ?? [], null, 2)}\n` },
+    { path: "review/category_mapping.json", content: `${JSON.stringify(context.categoryMappings, null, 2)}\n` },
+    ...(["pending", "running", "completed", "failed", "skipped"] as BatchItem["status"][]).map((statusValue) => ({
+      path: `run_state/${statusValue}.jsonl`,
+      content: serializeJsonl(records.filter((record) => record.status === statusValue)),
+    })),
+  ];
+
   for (const file of snapshot.manualLabels) {
-    await writeTextFile(root, `manual_labels/xany/${safeFileName(file.imageId)}.json`, JSON.stringify(labelFileToXAny(file), null, 2));
+    files.push({
+      path: `manual_labels/xany/${safeFileName(file.imageId)}.json`,
+      content: `${JSON.stringify(labelFileToXAny(file), null, 2)}\n`,
+    });
   }
-  for (const file of buildFinalLabelFiles(snapshot.manualLabels, snapshot.evaluation.matches)) {
-    await writeTextFile(root, `final_labels/${safeFileName(file.imageId)}.json`, JSON.stringify(labelFileToXAny(file), null, 2));
+  for (const file of context.finalLabels) {
+    files.push({
+      path: `final_labels/xany/${safeFileName(file.imageId)}.json`,
+      content: `${JSON.stringify(labelFileToXAny(file), null, 2)}\n`,
+    });
   }
+  for (const file of buildDatasetExportFiles(context.finalLabels, context.categoryMappings).files) {
+    files.push({ path: file.path, content: file.content });
+  }
+  return files;
+}
+
+function batchItemToProjectRecord(item: BatchItem) {
+  return {
+    image_id: item.entry.image_id,
+    path: item.entry.path,
+    status: item.status,
+    attempts: item.attempts,
+    entry: item.entry,
+    source_image_sha256: item.sourceHash || item.entry.source_image_sha256,
+    inference_image_sha256: item.inferenceHash || item.result?.image.inference_image_sha256,
+    error: item.error ? { message: item.error } : null,
+    result: item.result ?? null,
+  };
 }
 
 async function writeTextFile(root: FileSystemDirectoryHandleLike, path: string, content: string) {

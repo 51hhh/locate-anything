@@ -1,9 +1,16 @@
-import type { EvalLabelFile, ReviewDecision } from "./evaluation";
+import type {
+  CategoryMappingEntry,
+  EvalLabelFile,
+  ReviewDecision,
+  ReviewDecisionHistoryEntry,
+} from "./evaluation";
 
 export type StoredReviewState = {
   manualLabels: EvalLabelFile[];
   decisions: ReviewDecision[];
   iouThreshold: number;
+  categoryMappings: CategoryMappingEntry[];
+  decisionHistory: ReviewDecisionHistoryEntry[];
 };
 
 const DB_NAME = "locate-anything-review";
@@ -51,6 +58,8 @@ export function emptyReviewState(): StoredReviewState {
     manualLabels: [],
     decisions: [],
     iouThreshold: 0.5,
+    categoryMappings: [],
+    decisionHistory: [],
   };
 }
 
@@ -117,5 +126,7 @@ function normalizeState(value: unknown): StoredReviewState {
     iouThreshold: typeof parsed.iouThreshold === "number" && Number.isFinite(parsed.iouThreshold)
       ? parsed.iouThreshold
       : 0.5,
+    categoryMappings: Array.isArray(parsed.categoryMappings) ? parsed.categoryMappings : [],
+    decisionHistory: Array.isArray(parsed.decisionHistory) ? parsed.decisionHistory : [],
   };
 }

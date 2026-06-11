@@ -14,6 +14,9 @@ export type EvalShape = {
   point?: [number, number];
   imageWidth: number;
   imageHeight: number;
+  ignored?: boolean;
+  difficult?: boolean;
+  crowd?: boolean;
   raw?: unknown;
 };
 
@@ -50,6 +53,25 @@ export type ReviewDecision = {
   createdAt: string;
 };
 
+export type ReviewDecisionHistoryEntry = {
+  id: string;
+  createdAt: string;
+  action: string;
+  type: ReviewDecisionType;
+  matchIds: string[];
+  applied: ReviewDecision[];
+  replaced: ReviewDecision[];
+};
+
+export type CategoryMappingAction = "map" | "ignore";
+
+export type CategoryMappingEntry = {
+  sourceLabel: string;
+  targetLabel: string;
+  categoryId: number;
+  action: CategoryMappingAction;
+};
+
 export type EvalStatus = "tp" | "fp" | "fn" | "label_conflict";
 
 export type EvalMatch = {
@@ -74,6 +96,10 @@ export type EvalTotals = {
   unmatchedFp: number;
   unmatchedFn: number;
   conflicts: number;
+  ignoredManual: number;
+  ignoredPredictions: number;
+  difficultManual: number;
+  crowdManual: number;
   reviewed: number;
   precision: number;
   recall: number;
@@ -83,6 +109,18 @@ export type EvalTotals = {
 export type EvaluationResult = {
   matches: EvalMatch[];
   totals: EvalTotals;
+  thresholdSummary: EvalThresholdSummary[];
+};
+
+export type EvalThresholdSummary = {
+  iou_threshold: number;
+  tp: number;
+  fp: number;
+  fn: number;
+  conflicts: number;
+  precision: number;
+  recall: number;
+  mean_iou: number;
 };
 
 export type EvalImageSummary = {
@@ -124,8 +162,15 @@ export type EvalIouBucket = {
   count: number;
 };
 
+export type EvalConfusionCell = {
+  gt_label: string;
+  pred_label: string;
+  count: number;
+  mean_iou: number;
+};
+
 export type ReviewReport = {
-  version: "locate-anything-eval-v0.2";
+  version: "locate-anything-eval-v0.3";
   created_at: string;
   totals: EvalTotals;
   decisions: ReviewDecision[];
@@ -134,6 +179,8 @@ export type ReviewReport = {
   category_summary: EvalCategorySummary[];
   status_summary: EvalStatusSummary[];
   iou_buckets: EvalIouBucket[];
+  threshold_summary: EvalThresholdSummary[];
+  confusion_matrix: EvalConfusionCell[];
 };
 
 export type ReviewProjectSnapshot = {
@@ -142,6 +189,8 @@ export type ReviewProjectSnapshot = {
   iouThreshold: number;
   manualLabels: EvalLabelFile[];
   decisions: ReviewDecision[];
+  decisionHistory: ReviewDecisionHistoryEntry[];
+  categoryMappings: CategoryMappingEntry[];
   evaluation: EvaluationResult;
 };
 
@@ -153,6 +202,8 @@ type CocoPayload = {
     image_id: string | number;
     category_id?: string | number;
     bbox?: [number, number, number, number];
+    iscrowd?: number | boolean;
+    ignore?: number | boolean;
   }>;
 };
 
@@ -270,17 +321,55 @@ export function computeEvaluation(
   batchItems: BatchItem[],
   iouThreshold: number,
   decisions: ReviewDecision[],
+  options: {
+    categoryMappings?: CategoryMappingEntry[];
+    iouThresholds?: number[];
+  } = {},
 ): EvaluationResult {
   const modelLabels = modelLabelFilesFromBatch(batchItems);
+  const normalizedManualLabels = normalizeLabelFilesForEvaluation(manualLabels, options.categoryMappings ?? []);
+  const normalizedModelLabels = normalizeLabelFilesForEvaluation(modelLabels, options.categoryMappings ?? []);
+  const main = computeEvaluationCore(normalizedManualLabels, normalizedModelLabels, iouThreshold, decisions);
+  const thresholds = uniqueThresholds([...(options.iouThresholds ?? [0.5, 0.75, 0.9]), iouThreshold]);
+  return {
+    ...main,
+    thresholdSummary: thresholds.map((threshold) => {
+      const result = threshold === iouThreshold
+        ? main
+        : computeEvaluationCore(normalizedManualLabels, normalizedModelLabels, threshold, decisions);
+      return {
+        iou_threshold: threshold,
+        tp: result.totals.tp,
+        fp: result.totals.fp,
+        fn: result.totals.fn,
+        conflicts: result.totals.conflicts,
+        precision: result.totals.precision,
+        recall: result.totals.recall,
+        mean_iou: result.totals.meanIou,
+      };
+    }),
+  };
+}
+
+function computeEvaluationCore(
+  manualLabels: EvalLabelFile[],
+  modelLabels: EvalLabelFile[],
+  iouThreshold: number,
+  decisions: ReviewDecision[],
+): Omit<EvaluationResult, "thresholdSummary"> {
   const manualByImage = new Map(manualLabels.map((file) => [file.imageId, file]));
   const modelByImage = new Map(modelLabels.map((file) => [file.imageId, file]));
   const decisionByMatch = decisionsByMatchId(decisions);
   const imageIds = new Set([...manualByImage.keys(), ...modelByImage.keys()]);
   const matches: EvalMatch[] = [];
+  let ignoredPredictions = 0;
 
   for (const imageId of [...imageIds].sort()) {
-    const manual = (manualByImage.get(imageId)?.shapes ?? []).filter((shape) => shape.bbox);
-    const model = (modelByImage.get(imageId)?.shapes ?? []).filter((shape) => shape.bbox);
+    const allManual = (manualByImage.get(imageId)?.shapes ?? []).filter((shape) => shape.bbox);
+    const ignoredManual = allManual.filter(isIgnoredForEvaluation);
+    const manual = allManual.filter((shape) => !isIgnoredForEvaluation(shape));
+    const model = (modelByImage.get(imageId)?.shapes ?? [])
+      .filter((shape) => shape.bbox && !isIgnoredForEvaluation(shape));
     const usedGt = new Set<string>();
     const usedPred = new Set<string>();
 
@@ -336,6 +425,10 @@ export function computeEvaluation(
 
     for (const pred of model) {
       if (usedPred.has(pred.id)) continue;
+      if (ignoredManual.some((gt) => gt.bbox && pred.bbox && iou(gt.bbox, pred.bbox) >= iouThreshold)) {
+        ignoredPredictions += 1;
+        continue;
+      }
       matches.push(withDecision({
         id: `fp:${pred.id}`,
         imageId,
@@ -360,19 +453,26 @@ export function computeEvaluation(
   const tp = tpMatches.length;
   const fp = unmatchedFp + conflicts;
   const fn = unmatchedFn + conflicts;
+  const ignoredManual = manualLabels.reduce((sum, file) => sum + file.shapes.filter((shape) => shape.bbox && shape.ignored).length, 0);
+  const difficultManual = manualLabels.reduce((sum, file) => sum + file.shapes.filter((shape) => shape.bbox && shape.difficult).length, 0);
+  const crowdManual = manualLabels.reduce((sum, file) => sum + file.shapes.filter((shape) => shape.bbox && shape.crowd).length, 0);
   return {
     matches,
     totals: {
       manualImages: manualLabels.length,
       modelImages: modelLabels.length,
-      manualShapes: manualLabels.reduce((sum, file) => sum + file.shapes.filter((shape) => shape.bbox).length, 0),
-      modelShapes: modelLabels.reduce((sum, file) => sum + file.shapes.filter((shape) => shape.bbox).length, 0),
+      manualShapes: manualLabels.reduce((sum, file) => sum + file.shapes.filter((shape) => shape.bbox && !isIgnoredForEvaluation(shape)).length, 0),
+      modelShapes: modelLabels.reduce((sum, file) => sum + file.shapes.filter((shape) => shape.bbox && !isIgnoredForEvaluation(shape)).length, 0),
       tp,
       fp,
       fn,
       unmatchedFp,
       unmatchedFn,
       conflicts,
+      ignoredManual,
+      ignoredPredictions,
+      difficultManual,
+      crowdManual,
       reviewed: decisionByMatch.size,
       precision: tp + fp > 0 ? tp / (tp + fp) : 0,
       recall: tp + fn > 0 ? tp / (tp + fn) : 0,
@@ -442,6 +542,9 @@ export function labelFileToXAny(file: EvalLabelFile) {
               Math.max(0, shape.bbox[2] - shape.bbox[0]),
               Math.max(0, shape.bbox[3] - shape.bbox[1]),
             ],
+            ignored: Boolean(shape.ignored),
+            difficult: Boolean(shape.difficult),
+            crowd: Boolean(shape.crowd),
           },
         };
       }
@@ -453,7 +556,12 @@ export function labelFileToXAny(file: EvalLabelFile) {
         difficult: false,
         shape_type: "point",
         flags: {},
-        attributes: { source: shape.source },
+        attributes: {
+          source: shape.source,
+          ignored: Boolean(shape.ignored),
+          difficult: Boolean(shape.difficult),
+          crowd: Boolean(shape.crowd),
+        },
       };
     }),
     imagePath: file.imagePath,
@@ -470,7 +578,7 @@ export function labelFileToXAny(file: EvalLabelFile) {
 
 export function buildReviewReport(result: EvaluationResult, decisions: ReviewDecision[]): ReviewReport {
   return {
-    version: "locate-anything-eval-v0.2",
+    version: "locate-anything-eval-v0.3",
     created_at: new Date().toISOString(),
     totals: result.totals,
     decisions,
@@ -479,6 +587,8 @@ export function buildReviewReport(result: EvaluationResult, decisions: ReviewDec
     category_summary: buildCategorySummary(result.matches),
     status_summary: buildStatusSummary(result.matches),
     iou_buckets: buildIouBuckets(result.matches),
+    threshold_summary: result.thresholdSummary,
+    confusion_matrix: buildConfusionMatrix(result.matches),
   };
 }
 
@@ -609,11 +719,37 @@ export function buildIouBuckets(matches: EvalMatch[]): EvalIouBucket[] {
   return buckets;
 }
 
+export function buildConfusionMatrix(matches: EvalMatch[]): EvalConfusionCell[] {
+  const cells = new Map<string, EvalConfusionCell & { iouSum: number }>();
+  for (const match of matches) {
+    if (match.status !== "label_conflict" || !match.gt || !match.pred) continue;
+    const key = `${match.gt.label}\u0000${match.pred.label}`;
+    const cell = cells.get(key) ?? {
+      gt_label: match.gt.label,
+      pred_label: match.pred.label,
+      count: 0,
+      mean_iou: 0,
+      iouSum: 0,
+    };
+    cell.count += 1;
+    cell.iouSum += match.iou;
+    cells.set(key, cell);
+  }
+  return [...cells.values()]
+    .sort((a, b) => b.count - a.count || a.gt_label.localeCompare(b.gt_label) || a.pred_label.localeCompare(b.pred_label))
+    .map(({ iouSum, ...cell }) => ({
+      ...cell,
+      mean_iou: cell.count ? iouSum / cell.count : 0,
+    }));
+}
+
 export function createReviewSnapshot(
   iouThreshold: number,
   manualLabels: EvalLabelFile[],
   decisions: ReviewDecision[],
   evaluation: EvaluationResult,
+  categoryMappings: CategoryMappingEntry[] = [],
+  decisionHistory: ReviewDecisionHistoryEntry[] = [],
 ): ReviewProjectSnapshot {
   return {
     version: "locate-anything-review-v0.1",
@@ -621,12 +757,39 @@ export function createReviewSnapshot(
     iouThreshold,
     manualLabels,
     decisions,
+    decisionHistory,
+    categoryMappings,
     evaluation,
   };
 }
 
 export function serializeJsonl(rows: unknown[]) {
   return rows.map((row) => JSON.stringify(row)).join("\n") + (rows.length ? "\n" : "");
+}
+
+function normalizeLabelFilesForEvaluation(files: EvalLabelFile[], mappings: CategoryMappingEntry[]) {
+  if (!mappings.length) return files;
+  const bySource = new Map(mappings.map((item) => [item.sourceLabel, item]));
+  return files.map((file) => ({
+    ...file,
+    shapes: file.shapes.map((shape) => {
+      const mapping = bySource.get(shape.label);
+      if (!mapping) return shape;
+      if (mapping.action === "ignore") {
+        return { ...shape, ignored: true };
+      }
+      return { ...shape, label: mapping.targetLabel || shape.label };
+    }),
+  }));
+}
+
+function isIgnoredForEvaluation(shape: EvalShape) {
+  return Boolean(shape.ignored || shape.difficult || shape.crowd);
+}
+
+function uniqueThresholds(values: number[]) {
+  return [...new Set(values.map((value) => Number(value.toFixed(3))).filter((value) => Number.isFinite(value) && value > 0 && value <= 1))]
+    .sort((a, b) => a - b);
 }
 
 function parseXAnyOrLabelMe(payload: unknown, fileName: string, entryIndex: EntryIndex): EvalLabelFile {
@@ -654,9 +817,13 @@ function parseXAnyOrLabelMe(payload: unknown, fileName: string, entryIndex: Entr
     const label = stringValue(shape.label) || "object";
     const points = Array.isArray(shape.points) ? shape.points : [];
     const attrs = shape.attributes && typeof shape.attributes === "object" ? shape.attributes as Record<string, unknown> : {};
+    const flags = shape.flags && typeof shape.flags === "object" ? shape.flags as Record<string, unknown> : {};
     const bbox = rectFromUnknown(attrs.bbox_xyxy) || rectFromXywh(attrs.bbox_xywh) || rectFromPoints(points, imageWidth, imageHeight);
     const point = pointFromUnknown(attrs.point_xy) || pointFromPoints(points);
     if (!bbox && !point) return;
+    const difficult = booleanValue(shape.difficult) || booleanValue(attrs.difficult);
+    const ignored = booleanValue(attrs.ignored) || booleanValue(attrs.ignore) || booleanValue(flags.ignored) || booleanValue(flags.ignore);
+    const crowd = booleanValue(attrs.crowd) || booleanValue(attrs.iscrowd) || booleanValue(attrs.is_crowd) || booleanValue(flags.crowd);
     shapes.push({
       id: `manual:${imageId}:${index}:${safeName(label)}`,
       imageId,
@@ -668,6 +835,9 @@ function parseXAnyOrLabelMe(payload: unknown, fileName: string, entryIndex: Entr
       point,
       imageWidth,
       imageHeight,
+      ignored,
+      difficult,
+      crowd,
       raw: shape,
     });
   });
@@ -761,6 +931,9 @@ function parseCoco(payload: CocoPayload, fileName: string, entryIndex: EntryInde
       bbox: clipRect([x, y, x + w, y + h], width, height),
       imageWidth: width,
       imageHeight: height,
+      ignored: booleanValue(ann.ignore),
+      difficult: false,
+      crowd: booleanValue(ann.iscrowd),
       raw: ann,
     });
     files.set(imageId, file);
@@ -789,6 +962,7 @@ function parseVoc(text: string, fileName: string, entryIndex: EntryIndex, issues
     const ymin = Number(xmlText(block, "ymin"));
     const xmax = Number(xmlText(block, "xmax"));
     const ymax = Number(xmlText(block, "ymax"));
+    const difficult = xmlText(block, "difficult") === "1";
     if (![xmin, ymin, xmax, ymax].every(Number.isFinite)) {
       issues.push({ file: fileName, message: `object ${index + 1}: invalid bndbox` });
       return;
@@ -803,6 +977,9 @@ function parseVoc(text: string, fileName: string, entryIndex: EntryIndex, issues
       bbox: clipRect([xmin, ymin, xmax, ymax], width, height),
       imageWidth: width,
       imageHeight: height,
+      ignored: false,
+      difficult,
+      crowd: false,
       raw: block,
     });
   });
@@ -1356,6 +1533,16 @@ function stringValue(value: unknown) {
 
 function numberValue(value: unknown) {
   return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+function booleanValue(value: unknown) {
+  if (typeof value === "boolean") return value;
+  if (typeof value === "number") return value !== 0;
+  if (typeof value === "string") {
+    const clean = value.trim().toLowerCase();
+    return clean === "1" || clean === "true" || clean === "yes";
+  }
+  return false;
 }
 
 function xmlText(text: string, tag: string) {
