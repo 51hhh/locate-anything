@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Checkbox } from "@cloudflare/kumo/components/checkbox";
 import { Input } from "@cloudflare/kumo/components/input";
@@ -141,6 +141,27 @@ const defaultCategory = (task: TaskName) => {
   return "person, car";
 };
 
+const EMPTY_EVALUATION = computeEvaluation([], [], 0.5, []);
+const EMPTY_REVIEW_DECISIONS: ReviewDecision[] = [];
+const EMPTY_REVIEW_HISTORY: ReviewDecisionHistoryEntry[] = [];
+const EMPTY_LABEL_FILES: EvalLabelFile[] = [];
+const EMPTY_PROJECT_VALIDATION: ProjectValidationReport = {
+  status: "ok",
+  errors: 0,
+  warnings: 0,
+  infos: 0,
+  issues: [],
+  summary: {
+    manifestImages: 0,
+    localImages: 0,
+    predictions: 0,
+    manualLabels: 0,
+    finalLabels: 0,
+    activeDecisions: 0,
+    staleDecisions: 0,
+  },
+};
+
 const requestIdFromFile = (file: File | null) => {
   if (!file) return `image_${Date.now()}`;
   const base = file.name.replace(/\.[^.]+$/, "").replace(/[^a-zA-Z0-9_-]+/g, "_");
@@ -215,6 +236,7 @@ export function App() {
   const batchPanelRef = useRef<HTMLElement | null>(null);
   const batchAbortRef = useRef(false);
   const pendingPreviewResultRef = useRef<InferenceResponse | null>(null);
+  const fileHashCacheRef = useRef(new WeakMap<File, string>());
 
   const tokenLimit = capabilities?.max_new_tokens ?? { min: 256, max: 4096, step: 128 };
   const taskDefaults = capabilities?.task_defaults ?? DEFAULT_TASK_DEFAULTS;
@@ -334,9 +356,9 @@ export function App() {
         setError(errorMessage(err));
         setBatchStatus("Batch save failed");
       });
-    }, 500);
+    }, batchBusy ? 1500 : 500);
     return () => window.clearTimeout(handle);
-  }, [batchImages, batchItems, batchStatus, batchStoreLoaded, historyItems, manifestEntries, manifestProvided]);
+  }, [batchBusy, batchImages, batchItems, batchStatus, batchStoreLoaded, historyItems, manifestEntries, manifestProvided]);
 
   useEffect(() => {
     if (!selectedFile) {
@@ -455,6 +477,14 @@ export function App() {
     );
   };
 
+  const hashFile = useCallback(async (file: File) => {
+    const cached = fileHashCacheRef.current.get(file);
+    if (cached) return cached;
+    const hash = await sha256File(file);
+    fileHashCacheRef.current.set(file, hash);
+    return hash;
+  }, []);
+
   const rebuildBatch = (entries: ManifestEntry[], files: File[]) => {
     const hydrated = hydrateBatchItems(entries, files);
     setBatchItems(hydrated);
@@ -564,7 +594,7 @@ export function App() {
 
       patchBatchItem(item.id, { status: "running", error: undefined });
       try {
-        const sourceHash = await sha256File(item.file);
+        const sourceHash = await hashFile(item.file);
         const cached = resultByHash.get(sourceHash);
         if (cached) {
           const cachedInferenceHash = cached.image.inference_image_sha256 || sourceHash;
@@ -1016,7 +1046,7 @@ export function App() {
     }
   };
 
-  const previewBatchItem = (item: BatchItem) => {
+  const previewBatchItem = useCallback((item: BatchItem) => {
     setSelectedQueueItemId(item.id);
     if (!item.file) {
       setError(`No local image selected for ${item.entry.image_id}`);
@@ -1028,13 +1058,14 @@ export function App() {
     setResult(item.result ?? null);
     setPage("infer");
     setStatus(`Previewing ${item.entry.image_id}`);
-  };
+  }, []);
 
   const totalMarks = (result?.detections.length ?? 0) + (result?.points.length ?? 0);
   const batchCounts = useMemo(() => countBatch(batchItems), [batchItems]);
   const batchProgress = useMemo(() => progressFromCounts(batchCounts), [batchCounts]);
-  const completedBatchItems = batchItems.filter((item) => item.result);
+  const completedBatchItems = useMemo(() => batchItems.filter((item) => item.result), [batchItems]);
   const modelName = capabilities?.model.name || health?.model_name || "LocateAnything-3B";
+  const reviewDerivedActive = page === "review" || page === "projects";
   const visibleQueueItems = useMemo(
     () => filterQueueItems(batchItems, queueView),
     [batchItems, queueView],
@@ -1045,38 +1076,48 @@ export function App() {
   );
   const selectedVisibleQueueItemId = selectedVisibleQueueItem?.id ?? null;
   const evaluation = useMemo(
-    () => computeEvaluation(manualLabels, batchItems, iouThreshold, reviewDecisions, { categoryMappings, qualityPolicy }),
-    [batchItems, categoryMappings, iouThreshold, manualLabels, qualityPolicy, reviewDecisions],
+    () => reviewDerivedActive
+      ? computeEvaluation(manualLabels, batchItems, iouThreshold, reviewDecisions, { categoryMappings, qualityPolicy })
+      : EMPTY_EVALUATION,
+    [batchItems, categoryMappings, iouThreshold, manualLabels, qualityPolicy, reviewDecisions, reviewDerivedActive],
   );
   const activeReviewDecisions = useMemo(
-    () => filterActiveReviewDecisions(reviewDecisions, evaluation.matches),
-    [evaluation.matches, reviewDecisions],
+    () => reviewDerivedActive
+      ? filterActiveReviewDecisions(reviewDecisions, evaluation.matches)
+      : EMPTY_REVIEW_DECISIONS,
+    [evaluation.matches, reviewDecisions, reviewDerivedActive],
   );
   const activeReviewHistory = useMemo(
-    () => filterActiveReviewHistory(reviewHistory, activeReviewDecisions),
-    [activeReviewDecisions, reviewHistory],
+    () => reviewDerivedActive
+      ? filterActiveReviewHistory(reviewHistory, activeReviewDecisions)
+      : EMPTY_REVIEW_HISTORY,
+    [activeReviewDecisions, reviewDerivedActive, reviewHistory],
   );
   const reviewReport = useMemo(
     () => buildReviewReport(evaluation, activeReviewDecisions),
     [activeReviewDecisions, evaluation],
   );
   const finalLabels = useMemo(
-    () => buildFinalLabelFiles(manualLabels, evaluation.matches, finalLabelEdits),
-    [evaluation.matches, finalLabelEdits, manualLabels],
+    () => reviewDerivedActive
+      ? buildFinalLabelFiles(manualLabels, evaluation.matches, finalLabelEdits)
+      : EMPTY_LABEL_FILES,
+    [evaluation.matches, finalLabelEdits, manualLabels, reviewDerivedActive],
   );
   const projectValidation = useMemo(
-    () => validateReviewProject({
-      batchItems,
-      manualLabels,
-      finalLabels,
-      matches: evaluation.matches,
-      totals: evaluation.totals,
-      decisions: reviewDecisions,
-      activeDecisions: activeReviewDecisions,
-      categoryMappings,
-      finalLabelEdits,
-      qualityPolicy,
-    }),
+    () => reviewDerivedActive
+      ? validateReviewProject({
+        batchItems,
+        manualLabels,
+        finalLabels,
+        matches: evaluation.matches,
+        totals: evaluation.totals,
+        decisions: reviewDecisions,
+        activeDecisions: activeReviewDecisions,
+        categoryMappings,
+        finalLabelEdits,
+        qualityPolicy,
+      })
+      : EMPTY_PROJECT_VALIDATION,
     [
       activeReviewDecisions,
       batchItems,
@@ -1087,13 +1128,15 @@ export function App() {
       finalLabels,
       manualLabels,
       qualityPolicy,
+      reviewDerivedActive,
       reviewDecisions,
     ],
   );
 
   useEffect(() => {
+    if (!reviewDerivedActive) return;
     setCategoryMappings((current) => collectCategoryMappings(manualLabels, batchItems, current));
-  }, [batchItems, manualLabels]);
+  }, [batchItems, manualLabels, reviewDerivedActive]);
 
   useEffect(() => {
     if (!visibleQueueItems.length) return;
@@ -1726,6 +1769,8 @@ function QueuePage({
 }) {
   const canRun = allBatchItems.some((item) => item.file && item.status !== "completed" && item.status !== "skipped");
   const canClear = allBatchItems.length > 0 && !batchBusy;
+  const tableWrapRef = useRef<HTMLDivElement | null>(null);
+  const rowRefs = useRef(new Map<string, HTMLTableRowElement>());
   const queueTabs = [
     { value: "all", label: `All ${allBatchItems.length}` },
     { value: "processing", label: `Processing ${batchCounts.running}` },
@@ -1733,6 +1778,39 @@ function QueuePage({
     { value: "completed", label: `Completed ${batchCounts.completed + batchCounts.skipped}` },
     { value: "failed", label: `Errors ${batchCounts.failed}` },
   ];
+  const registerQueueRow = useCallback((id: string, node: HTMLTableRowElement | null) => {
+    if (node) {
+      rowRefs.current.set(id, node);
+    } else {
+      rowRefs.current.delete(id);
+    }
+  }, []);
+  const selectQueueItemAt = useCallback((index: number, focus = false) => {
+    const next = batchItems[Math.max(0, Math.min(batchItems.length - 1, index))];
+    if (!next) return;
+    onSelectItem(next.id);
+    window.requestAnimationFrame(() => {
+      const row = rowRefs.current.get(next.id);
+      row?.scrollIntoView({ block: "nearest" });
+      if (focus) row?.focus({ preventScroll: true });
+    });
+  }, [batchItems, onSelectItem]);
+  const handleQueueKeyDown = useCallback((event: KeyboardEvent<HTMLDivElement>) => {
+    const target = event.target as HTMLElement | null;
+    if (target?.closest("button,input,select,textarea,a")) return;
+    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+    event.preventDefault();
+    const currentIndex = Math.max(0, batchItems.findIndex((item) => item.id === selectedItemId));
+    if (event.key === "ArrowDown") selectQueueItemAt(currentIndex + 1, true);
+    if (event.key === "ArrowUp") selectQueueItemAt(currentIndex - 1, true);
+    if (event.key === "Home") selectQueueItemAt(0, true);
+    if (event.key === "End") selectQueueItemAt(batchItems.length - 1, true);
+  }, [batchItems, selectedItemId, selectQueueItemAt]);
+
+  useEffect(() => {
+    if (!selectedItemId) return;
+    rowRefs.current.get(selectedItemId)?.scrollIntoView({ block: "nearest" });
+  }, [selectedItemId]);
 
   return (
     <section className="queue-page">
@@ -1821,7 +1899,13 @@ function QueuePage({
         </div>
 
         <div className="queue-detail-grid">
-          <div className="table-wrap">
+          <div
+            ref={tableWrapRef}
+            className="table-wrap queue-table-wrap"
+            tabIndex={0}
+            aria-label="Batch queue table"
+            onKeyDown={handleQueueKeyDown}
+          >
             <Table>
               <Table.Header variant="compact" sticky>
                 <Table.Row>
@@ -1837,43 +1921,14 @@ function QueuePage({
               </Table.Header>
               <Table.Body>
                 {batchItems.map((item) => (
-                  <Table.Row
+                  <QueueTableRow
                     key={item.id}
-                    className="queue-table-row"
-                    variant={selectedItemId === item.id ? "selected" : "default"}
-                    tabIndex={0}
-                    onClick={() => onSelectItem(item.id)}
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter" || event.key === " ") {
-                        event.preventDefault();
-                        onSelectItem(item.id);
-                      }
-                    }}
-                  >
-                    <Table.Cell>
-                      <span className={`status-chip ${item.status}`}>{item.status}</span>
-                    </Table.Cell>
-                    <Table.Cell>{item.entry.image_id}</Table.Cell>
-                    <Table.Cell className="truncate-cell">{item.entry.path}</Table.Cell>
-                    <Table.Cell>{item.attempts}</Table.Cell>
-                    <Table.Cell>{item.result?.detections.length ?? 0}</Table.Cell>
-                    <Table.Cell>{item.result?.points.length ?? 0}</Table.Cell>
-                    <Table.Cell>
-                      <Button
-                        size="xs"
-                        variant="secondary"
-                        icon={<FileImage size={12} />}
-                        disabled={!item.file}
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          onPreviewItem(item);
-                        }}
-                      >
-                        Open
-                      </Button>
-                    </Table.Cell>
-                    <Table.Cell className="truncate-cell">{item.error || ""}</Table.Cell>
-                  </Table.Row>
+                    item={item}
+                    selected={selectedItemId === item.id}
+                    onSelectItem={onSelectItem}
+                    onPreviewItem={onPreviewItem}
+                    registerRow={registerQueueRow}
+                  />
                 ))}
               </Table.Body>
             </Table>
@@ -1922,6 +1977,67 @@ function QueuePage({
     </section>
   );
 }
+
+const QueueTableRow = memo(function QueueTableRow({
+  item,
+  selected,
+  onSelectItem,
+  onPreviewItem,
+  registerRow,
+}: {
+  item: BatchItem;
+  selected: boolean;
+  onSelectItem: (id: string) => void;
+  onPreviewItem: (item: BatchItem) => void;
+  registerRow: (id: string, node: HTMLTableRowElement | null) => void;
+}) {
+  return (
+    <Table.Row
+      ref={(node) => registerRow(item.id, node)}
+      className={`queue-table-row ${selected ? "selected" : ""}`}
+      variant={selected ? "selected" : "default"}
+      tabIndex={0}
+      aria-selected={selected}
+      data-queue-item-id={item.id}
+      onClick={() => onSelectItem(item.id)}
+      onKeyDown={(event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          onSelectItem(item.id);
+        }
+      }}
+    >
+      <Table.Cell>
+        <span className={`status-chip ${item.status}`}>{item.status}</span>
+      </Table.Cell>
+      <Table.Cell>{item.entry.image_id}</Table.Cell>
+      <Table.Cell className="truncate-cell">{item.entry.path}</Table.Cell>
+      <Table.Cell>{item.attempts}</Table.Cell>
+      <Table.Cell>{item.result?.detections.length ?? 0}</Table.Cell>
+      <Table.Cell>{item.result?.points.length ?? 0}</Table.Cell>
+      <Table.Cell>
+        <Button
+          size="xs"
+          variant="secondary"
+          icon={<FileImage size={12} />}
+          disabled={!item.file}
+          onClick={(event) => {
+            event.stopPropagation();
+            onPreviewItem(item);
+          }}
+        >
+          Open
+        </Button>
+      </Table.Cell>
+      <Table.Cell className="truncate-cell">{item.error || ""}</Table.Cell>
+    </Table.Row>
+  );
+}, (previous, next) => (
+  previous.item === next.item
+  && previous.selected === next.selected
+  && previous.onSelectItem === next.onSelectItem
+  && previous.onPreviewItem === next.onPreviewItem
+));
 
 function ProjectsPage({
   sidecarUrl,
@@ -2131,6 +2247,15 @@ function SummaryLine({ label, value }: { label: string; value: string | number }
 function QueuePreview({ item }: { item: BatchItem | null }) {
   const [url, setUrl] = useState<string | null>(null);
   const [size, setSize] = useState({ width: 0, height: 0 });
+  const urlCacheRef = useRef<Array<{ file: File; url: string }>>([]);
+  const sizeCacheRef = useRef(new WeakMap<File, { width: number; height: number }>());
+
+  useEffect(() => {
+    return () => {
+      for (const cached of urlCacheRef.current) URL.revokeObjectURL(cached.url);
+      urlCacheRef.current = [];
+    };
+  }, []);
 
   useEffect(() => {
     if (!item?.file) {
@@ -2138,9 +2263,9 @@ function QueuePreview({ item }: { item: BatchItem | null }) {
       setSize({ width: 0, height: 0 });
       return;
     }
-    const nextUrl = URL.createObjectURL(item.file);
+    const nextUrl = cachedObjectUrl(urlCacheRef.current, item.file);
     setUrl(nextUrl);
-    return () => URL.revokeObjectURL(nextUrl);
+    setSize(sizeCacheRef.current.get(item.file) ?? { width: 0, height: 0 });
   }, [item?.file]);
 
   const overlaySize = item?.result?.image.source_width && item.result.image.source_height
@@ -2161,12 +2286,18 @@ function QueuePreview({ item }: { item: BatchItem | null }) {
             <img
               src={url}
               alt=""
-              onLoad={(event) =>
-                setSize({
+              decoding="async"
+              onLoad={(event) => {
+                const next = {
                   width: event.currentTarget.naturalWidth,
                   height: event.currentTarget.naturalHeight,
-                })
-              }
+                };
+                const loadedFile = item?.file;
+                if (loadedFile) sizeCacheRef.current.set(loadedFile, next);
+                setSize((current) => {
+                  return current.width === next.width && current.height === next.height ? current : next;
+                });
+              }}
             />
             {item?.result && overlaySize.width > 0 && overlaySize.height > 0 ? (
               <svg
@@ -2205,6 +2336,22 @@ function QueuePreview({ item }: { item: BatchItem | null }) {
       )}
     </aside>
   );
+}
+
+function cachedObjectUrl(cache: Array<{ file: File; url: string }>, file: File) {
+  const existingIndex = cache.findIndex((item) => item.file === file);
+  if (existingIndex >= 0) {
+    const [existing] = cache.splice(existingIndex, 1);
+    cache.push(existing);
+    return existing.url;
+  }
+  const created = { file, url: URL.createObjectURL(file) };
+  cache.push(created);
+  while (cache.length > 24) {
+    const stale = cache.shift();
+    if (stale) URL.revokeObjectURL(stale.url);
+  }
+  return created.url;
 }
 
 function StatusPill({ ok, text }: { ok: boolean; text: string }) {

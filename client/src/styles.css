@@ -655,6 +655,15 @@ h3 {
   border-radius: 8px;
 }
 
+.queue-table-wrap {
+  outline: none;
+}
+
+.queue-table-wrap:focus-visible {
+  border-color: #2563eb;
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.16);
+}
+
 .queue-detail-grid {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 360px;
@@ -758,11 +767,25 @@ h3 {
 .queue-table-row {
   cursor: pointer;
   outline: none;
+  transition: background-color 120ms ease, box-shadow 120ms ease;
 }
 
 .queue-table-row:hover,
 .queue-table-row:focus-visible {
   background: #f5f6f7;
+}
+
+.queue-table-row.selected,
+.queue-table-row[aria-selected="true"] {
+  background: #e8f0ff !important;
+  box-shadow: inset 3px 0 0 #2563eb;
+}
+
+.queue-table-row.selected:hover,
+.queue-table-row[aria-selected="true"]:hover,
+.queue-table-row.selected:focus-visible,
+.queue-table-row[aria-selected="true"]:focus-visible {
+  background: #dbeafe !important;
 }
 
 .visual-pane,

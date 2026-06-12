@@ -21,14 +21,17 @@ export type StoredBatchState = {
   historyItems: HistoryEntry[];
 };
 
-const DB_NAME = "locate-anything-batch";
+const DB_NAME = "locate-anything-batch-light";
+const LEGACY_DB_NAME = "locate-anything-batch";
 const DB_VERSION = 1;
 const STORE_NAME = "batch";
-const STATE_KEY = "default";
+const STATE_KEY = "state";
 
 let memoryState: StoredBatchState = emptyBatchState();
+let legacyCleanupRequested = false;
 
 export async function loadStoredBatchState(): Promise<StoredBatchState> {
+  requestLegacyCleanup();
   const idbState = await readIndexedDbState();
   if (idbState) {
     memoryState = normalizeState(idbState);
@@ -41,9 +44,10 @@ export async function saveStoredBatchState(state: StoredBatchState): Promise<voi
   memoryState = normalizeState(state);
   const db = await openBatchDb();
   if (!db) return;
-  await requestToPromise(
-    db.transaction(STORE_NAME, "readwrite").objectStore(STORE_NAME).put(memoryState, STATE_KEY),
-  );
+  const tx = db.transaction(STORE_NAME, "readwrite");
+  const store = tx.objectStore(STORE_NAME);
+  store.put(lightweightState(memoryState), STATE_KEY);
+  await transactionToPromise(tx);
   db.close();
 }
 
@@ -65,9 +69,8 @@ export function emptyBatchState(): StoredBatchState {
 async function readIndexedDbState() {
   const db = await openBatchDb();
   if (!db) return null;
-  const value = await requestToPromise<unknown>(
-    db.transaction(STORE_NAME, "readonly").objectStore(STORE_NAME).get(STATE_KEY),
-  );
+  const store = db.transaction(STORE_NAME, "readonly").objectStore(STORE_NAME);
+  const value = await requestToPromise<unknown>(store.get(STATE_KEY));
   db.close();
   return value ? normalizeState(value) : null;
 }
@@ -95,6 +98,27 @@ function requestToPromise<T>(request: IDBRequest<T>): Promise<T> {
   });
 }
 
+function transactionToPromise(transaction: IDBTransaction): Promise<void> {
+  return new Promise((resolve, reject) => {
+    transaction.oncomplete = () => resolve();
+    transaction.onerror = () => reject(transaction.error ?? new Error("IndexedDB transaction failed"));
+    transaction.onabort = () => reject(transaction.error ?? new Error("IndexedDB transaction aborted"));
+  });
+}
+
+function lightweightState(state: StoredBatchState): StoredBatchState {
+  return {
+    ...state,
+    batchItems: state.batchItems.map(lightweightBatchItem),
+    batchImages: [],
+  };
+}
+
+function lightweightBatchItem(item: BatchItem): BatchItem {
+  const { file: _file, ...rest } = item;
+  return rest;
+}
+
 function normalizeState(value: unknown): StoredBatchState {
   if (!value || typeof value !== "object") return emptyBatchState();
   const parsed = value as Partial<StoredBatchState>;
@@ -104,7 +128,7 @@ function normalizeState(value: unknown): StoredBatchState {
   return {
     batchItems,
     batchStatus: normalizeBatchStatus(parsed.batchStatus, batchItems, hadRunningItems),
-    batchImages: Array.isArray(parsed.batchImages) ? parsed.batchImages.filter((file) => file instanceof File) : [],
+    batchImages: [],
     manifestEntries: Array.isArray(parsed.manifestEntries) ? parsed.manifestEntries : [],
     manifestProvided: Boolean(parsed.manifestProvided),
     historyItems: Array.isArray(parsed.historyItems) ? parsed.historyItems.slice(0, 200) : [],
@@ -134,6 +158,7 @@ function normalizeBatchItems(value: unknown): BatchItem[] {
         : "pending";
     return [{
       ...parsed,
+      file: undefined,
       id: parsed.id || parsed.entry.image_id,
       entry: parsed.entry,
       status,
@@ -141,4 +166,16 @@ function normalizeBatchItems(value: unknown): BatchItem[] {
       error: parsed.error,
     }];
   });
+}
+
+function requestLegacyCleanup() {
+  if (legacyCleanupRequested || typeof indexedDB === "undefined") return;
+  legacyCleanupRequested = true;
+  window.setTimeout(() => {
+    try {
+      indexedDB.deleteDatabase(LEGACY_DB_NAME);
+    } catch {
+      // Best-effort cleanup only. The light store never reads the legacy blob store.
+    }
+  }, 1500);
 }
