@@ -24,6 +24,7 @@ from la_batch.project_server import (
     summarize_project,
     write_project_files,
 )
+from la_batch.project_validation import validate_project
 from la_batch.state import init_project, make_record, save_state
 
 
@@ -41,6 +42,24 @@ class BatchCoreTest(unittest.TestCase):
 
             self.assertEqual([item["image_id"] for item in entries], ["same", "same_2"])
             self.assertEqual(entries[0]["path"], "a/same.png")
+
+    def test_entries_from_images_keep_trashed_named_images(self) -> None:
+        with TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            images = tmp_path / "images"
+            images.mkdir()
+            (images / ".trashed-123-image.jpg").write_bytes(b"image")
+            (images / "good.jpg").write_bytes(b"good")
+
+            entries = entries_from_images(images)
+
+            self.assertEqual(
+                entries,
+                [
+                    {"image_id": "trashed-123-image", "path": ".trashed-123-image.jpg"},
+                    {"image_id": "good", "path": "good.jpg"},
+                ],
+            )
 
     def test_manifest_missing_id_uses_path_and_resolves_image(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -130,7 +149,11 @@ class BatchCoreTest(unittest.TestCase):
                 return {
                     "request_id": kwargs["request_id"],
                     "status": "ok",
-                    "image": {"source_width": 10, "source_height": 10},
+                    "image": {
+                        "source_width": 10,
+                        "source_height": 10,
+                        "inference_image_sha256": "model-input-hash",
+                    },
                     "input": {"task": kwargs["task"], "category": kwargs["category"], "mode": kwargs["mode"]},
                     "metadata": {"model_name": "LocateAnything-3B", "api_version": "v1"},
                     "detections": [],
@@ -164,6 +187,7 @@ class BatchCoreTest(unittest.TestCase):
             self.assertEqual([record["image_id"] for record in completed], ["one"])
             self.assertEqual([record["image_id"] for record in skipped], ["two"])
             self.assertEqual(skipped[0]["result"]["request_id"], "two")
+            self.assertEqual(skipped[0]["inference_image_sha256"], "model-input-hash")
 
     def test_failed_record_waits_for_retry_failed_flag(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -397,6 +421,47 @@ class BatchCoreTest(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
                 thread.join(timeout=5)
+
+    def test_validate_project_reports_mismatched_request_id(self) -> None:
+        with TemporaryDirectory() as tmp:
+            project = Path(tmp) / "project"
+            init_project(project)
+            (project / "manifest.jsonl").write_text('{"image_id":"img","path":"img.png"}\n', encoding="utf-8")
+            record = {
+                "image_id": "img",
+                "path": "img.png",
+                "entry": {"image_id": "img", "path": "img.png"},
+                "status": "completed",
+                "attempts": 1,
+                "result": {"request_id": "wrong", "detections": [], "points": []},
+            }
+            save_state(project, [record])
+            (project / "predictions.jsonl").write_text(
+                '{"image_id":"img","request_id":"wrong","detections":[],"points":[]}\n',
+                encoding="utf-8",
+            )
+
+            report = validate_project(project)
+
+            self.assertEqual(report["status"], "error")
+            self.assertIn("RESULT_IMAGE_ID_MISMATCH", [issue["code"] for issue in report["issues"]])
+
+    def test_validate_project_warns_stale_decisions(self) -> None:
+        with TemporaryDirectory() as tmp:
+            project = Path(tmp) / "project"
+            init_project(project)
+            (project / "manifest.jsonl").write_text('{"image_id":"img","path":"img.png"}\n', encoding="utf-8")
+            (project / "project.json").write_text(
+                json.dumps({"decisions": [{"matchId": "missing"}]}),
+                encoding="utf-8",
+            )
+            (project / "eval").mkdir(exist_ok=True)
+            (project / "eval" / "matches.jsonl").write_text('{"id":"active"}\n', encoding="utf-8")
+
+            report = validate_project(project)
+
+            self.assertEqual(report["status"], "warning")
+            self.assertIn("STALE_DECISION", [issue["code"] for issue in report["issues"]])
 
 
 if __name__ == "__main__":

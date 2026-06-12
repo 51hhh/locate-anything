@@ -77,6 +77,18 @@ export type ReviewQualityPolicy = {
   minBoxArea: number;
 };
 
+export type FinalLabelEdit = {
+  shapeId: string;
+  label?: string;
+  ignored?: boolean;
+  difficult?: boolean;
+  crowd?: boolean;
+  deleted?: boolean;
+  updatedAt: string;
+};
+
+export type FinalLabelEditPatch = Partial<Omit<FinalLabelEdit, "shapeId" | "updatedAt">>;
+
 export type EvalStatus = "tp" | "fp" | "fn" | "label_conflict";
 
 export type EvalMatch = {
@@ -197,6 +209,7 @@ export type ReviewProjectSnapshot = {
   decisions: ReviewDecision[];
   decisionHistory: ReviewDecisionHistoryEntry[];
   categoryMappings: CategoryMappingEntry[];
+  finalLabelEdits?: FinalLabelEdit[];
   evaluation: EvaluationResult;
 };
 
@@ -502,7 +515,11 @@ export function buildDecision(match: EvalMatch, type: ReviewDecisionType): Revie
   };
 }
 
-export function buildFinalLabelFiles(manualLabels: EvalLabelFile[], matches: EvalMatch[]): EvalLabelFile[] {
+export function buildFinalLabelFiles(
+  manualLabels: EvalLabelFile[],
+  matches: EvalMatch[],
+  edits: FinalLabelEdit[] = [],
+): EvalLabelFile[] {
   const byImage = new Map<string, EvalLabelFile>();
   for (const file of manualLabels) {
     byImage.set(file.imageId, { ...file, shapes: [...file.shapes] });
@@ -521,7 +538,8 @@ export function buildFinalLabelFiles(manualLabels: EvalLabelFile[], matches: Eva
     byImage.set(match.imageId, base);
   }
 
-  return [...byImage.values()].sort((a, b) => a.imageId.localeCompare(b.imageId));
+  return applyFinalLabelEdits([...byImage.values()], edits)
+    .sort((a, b) => a.imageId.localeCompare(b.imageId));
 }
 
 export function labelFileToXAny(file: EvalLabelFile) {
@@ -766,6 +784,7 @@ export function createReviewSnapshot(
   categoryMappings: CategoryMappingEntry[] = [],
   decisionHistory: ReviewDecisionHistoryEntry[] = [],
   qualityPolicy: ReviewQualityPolicy = { autoAcceptIou: 0.75, minBoxArea: 0 },
+  finalLabelEdits: FinalLabelEdit[] = [],
 ): ReviewProjectSnapshot {
   return {
     version: "locate-anything-review-v0.1",
@@ -776,8 +795,32 @@ export function createReviewSnapshot(
     decisions,
     decisionHistory,
     categoryMappings,
+    finalLabelEdits,
     evaluation,
   };
+}
+
+function applyFinalLabelEdits(files: EvalLabelFile[], edits: FinalLabelEdit[]) {
+  const editByShapeId = new Map(edits.map((edit) => [edit.shapeId, edit]));
+  if (!editByShapeId.size) {
+    return files.map((file) => ({ ...file, shapes: [...file.shapes] }));
+  }
+
+  return files.map((file) => ({
+    ...file,
+    shapes: file.shapes.flatMap((shape) => {
+      const edit = editByShapeId.get(shape.id);
+      if (!edit) return [{ ...shape }];
+      if (edit.deleted) return [];
+      return [{
+        ...shape,
+        label: edit.label !== undefined ? edit.label : shape.label,
+        ignored: edit.ignored !== undefined ? edit.ignored : shape.ignored,
+        difficult: edit.difficult !== undefined ? edit.difficult : shape.difficult,
+        crowd: edit.crowd !== undefined ? edit.crowd : shape.crowd,
+      }];
+    }),
+  }));
 }
 
 export function serializeJsonl(rows: unknown[]) {

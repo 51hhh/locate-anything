@@ -4,11 +4,14 @@
 
 import asyncio
 import hashlib
+import json
+import logging
 import os
 import re
 import time
 from datetime import datetime, timezone
 from io import BytesIO
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
@@ -32,7 +35,15 @@ HOST = os.environ.get("API_HOST", "0.0.0.0")
 PORT = int(os.environ.get("API_PORT", "8080"))
 MAX_QUEUE_SIZE = int(os.environ.get("MAX_QUEUE_SIZE", "4"))
 MAX_DECODE_PIXELS = int(os.environ.get("MAX_DECODE_PIXELS", "100000000"))
+MAX_INFERENCE_PIXELS = int(os.environ.get("MAX_INFERENCE_PIXELS", "2500000"))
+MAX_INFERENCE_SIDE = int(os.environ.get("MAX_INFERENCE_SIDE", "2048"))
 CORS_ORIGINS = [origin.strip() for origin in os.environ.get("CORS_ORIGINS", "*").split(",") if origin.strip()]
+
+logging.basicConfig(
+    level=os.environ.get("LOG_LEVEL", "INFO").upper(),
+    format="%(asctime)s %(levelname)s %(message)s",
+)
+LOGGER = logging.getLogger("locateanything.api")
 
 TASKS = ("Detection", "Grounding", "OCR", "GUI", "Pointing")
 MODES = ("fast", "hybrid", "slow")
@@ -57,6 +68,9 @@ _worker: Optional[LocateAnythingWorker] = None
 _worker_lock = asyncio.Lock()
 _model_lock = asyncio.Lock()
 _queue_slots = asyncio.Semaphore(MAX_QUEUE_SIZE)
+_last_error: Optional[Dict[str, Any]] = None
+_last_success_at: Optional[str] = None
+_request_count = 0
 
 
 def now_iso() -> str:
@@ -67,6 +81,15 @@ def queue_depth() -> int:
     return MAX_QUEUE_SIZE - getattr(_queue_slots, "_value", 0)
 
 
+def log_event(level: int, event: str, **fields: Any) -> None:
+    payload = {
+        "event": event,
+        "created_at": now_iso(),
+        **fields,
+    }
+    LOGGER.log(level, json.dumps(payload, ensure_ascii=False, default=str))
+
+
 def error_response(
     request_id: Optional[str],
     status_code: int,
@@ -74,6 +97,25 @@ def error_response(
     message: str,
     retryable: bool,
 ) -> JSONResponse:
+    global _last_error
+    _last_error = {
+        "request_id": request_id,
+        "status_code": status_code,
+        "code": code,
+        "message": message,
+        "retryable": retryable,
+        "created_at": now_iso(),
+    }
+    log_event(
+        logging.ERROR if status_code >= 500 else logging.WARNING,
+        "request_error",
+        request_id=request_id,
+        status_code=status_code,
+        code=code,
+        message=message,
+        retryable=retryable,
+        queue_depth=queue_depth(),
+    )
     return JSONResponse(
         status_code=status_code,
         content={
@@ -200,6 +242,27 @@ def decode_image(image_bytes: bytes) -> Image.Image:
     return img.convert("RGB")
 
 
+def resize_for_inference(img: Image.Image) -> tuple[Image.Image, bool]:
+    width, height = img.size
+    scale = 1.0
+    if MAX_INFERENCE_SIDE > 0:
+        scale = min(scale, MAX_INFERENCE_SIDE / max(width, height))
+    if MAX_INFERENCE_PIXELS > 0 and width * height > MAX_INFERENCE_PIXELS:
+        scale = min(scale, (MAX_INFERENCE_PIXELS / float(width * height)) ** 0.5)
+    if scale >= 1.0:
+        return img, False
+    next_size = (
+        max(1, int(round(width * scale))),
+        max(1, int(round(height * scale))),
+    )
+    return img.resize(next_size, Image.Resampling.LANCZOS), True
+
+
+def hash_inference_image(img: Image.Image) -> str:
+    payload = f"{img.mode}:{img.width}x{img.height}\0".encode("utf-8") + img.tobytes()
+    return hashlib.sha256(payload).hexdigest()
+
+
 async def get_worker() -> LocateAnythingWorker:
     global _worker
     if _worker is None:
@@ -225,16 +288,76 @@ def run_inference_sync(
     )
 
 
-@app.get("/v1/health")
-async def health() -> Dict[str, Any]:
+def gpu_diagnostics() -> Dict[str, Any]:
+    available = torch.cuda.is_available()
+    info: Dict[str, Any] = {"available": available}
+    if not available:
+        return info
+    try:
+        device_index = torch.cuda.current_device()
+        props = torch.cuda.get_device_properties(device_index)
+        info.update(
+            {
+                "device_index": device_index,
+                "name": torch.cuda.get_device_name(device_index),
+                "capability": list(torch.cuda.get_device_capability(device_index)),
+                "memory_allocated_mb": round(torch.cuda.memory_allocated(device_index) / 1024 / 1024, 2),
+                "memory_reserved_mb": round(torch.cuda.memory_reserved(device_index) / 1024 / 1024, 2),
+                "memory_total_mb": round(props.total_memory / 1024 / 1024, 2),
+            }
+        )
+    except Exception as exc:
+        info["error"] = str(exc)
+    return info
+
+
+def health_payload() -> Dict[str, Any]:
+    gpu = gpu_diagnostics()
     return {
         "status": "ok",
+        "api_version": API_VERSION,
+        "time": now_iso(),
         "model_loaded": _worker is not None,
         "model_name": MODEL_NAME,
         "model_path": MODEL_PATH,
-        "device": "cuda" if torch.cuda.is_available() else "cpu",
+        "model_exists": Path(MODEL_PATH).exists(),
+        "device": "cuda" if gpu.get("available") else "cpu",
+        "cuda_available": bool(gpu.get("available")),
+        "gpu": gpu,
         "queue_depth": queue_depth(),
         "max_queue_size": MAX_QUEUE_SIZE,
+        "max_decode_pixels": MAX_DECODE_PIXELS,
+        "max_inference_pixels": MAX_INFERENCE_PIXELS,
+        "max_inference_side": MAX_INFERENCE_SIDE,
+        "request_count": _request_count,
+        "last_success_at": _last_success_at,
+        "last_error": _last_error,
+    }
+
+
+@app.get("/v1/health")
+async def health() -> Dict[str, Any]:
+    return health_payload()
+
+
+@app.get("/v1/diagnostics")
+async def diagnostics() -> Dict[str, Any]:
+    return {
+        **health_payload(),
+        "capabilities": {
+            "tasks": list(TASKS),
+            "decoding_modes": list(MODES),
+            "max_new_tokens": {"min": 256, "max": 4096, "step": 128},
+            "task_defaults": TASK_DEFAULTS,
+            "output_types": ["box", "point", "raw_text", "parsed_annotation"],
+        },
+        "env": {
+            "api_host": HOST,
+            "api_port": PORT,
+            "cors_origins": CORS_ORIGINS,
+            "hf_endpoint": os.environ.get("HF_ENDPOINT"),
+            "tokenizers_parallelism": os.environ.get("TOKENIZERS_PARALLELISM"),
+        },
     }
 
 
@@ -267,7 +390,10 @@ async def infer_image(
     source_width: Optional[int] = Form(None),
     source_height: Optional[int] = Form(None),
 ) -> JSONResponse:
+    global _last_success_at, _request_count
     request_id = request_id or f"req_{int(time.time() * 1000)}"
+    _request_count += 1
+    filename = image.filename or ""
 
     if task not in TASKS:
         return error_response(request_id, 400, "INVALID_TASK", f"task must be one of {TASKS}", False)
@@ -294,17 +420,58 @@ async def infer_image(
         return error_response(request_id, 429, "MODEL_BUSY", "inference queue is full", True)
 
     started = time.time()
+    source_width_actual = 0
+    source_height_actual = 0
+    inference_width = 0
+    inference_height = 0
     try:
+        log_event(
+            logging.INFO,
+            "infer_start",
+            request_id=request_id,
+            filename=filename,
+            content_type=image.content_type,
+            task=task,
+            category=category,
+            mode=mode,
+            point_mode=bool(point_mode),
+            max_new_tokens=int(max_new_tokens),
+            queue_depth=queue_depth(),
+        )
         image_bytes = await image.read()
-        inference_hash = hashlib.sha256(image_bytes).hexdigest()
-        source_hash = source_image_sha256 or inference_hash
+        uploaded_hash = hashlib.sha256(image_bytes).hexdigest()
+        source_hash = source_image_sha256 or uploaded_hash
         try:
-            pil_img = await asyncio.to_thread(decode_image, image_bytes)
+            source_img = await asyncio.to_thread(decode_image, image_bytes)
         except Exception as exc:
+            log_event(
+                logging.WARNING,
+                "invalid_image",
+                request_id=request_id,
+                filename=filename,
+                bytes=len(image_bytes),
+                message=str(exc),
+            )
             return error_response(request_id, 400, "INVALID_IMAGE", str(exc), False)
 
-        width, height = pil_img.size
+        source_width_actual, source_height_actual = source_img.size
+        pil_img, resized = resize_for_inference(source_img)
+        inference_hash = hash_inference_image(pil_img)
+        inference_width, inference_height = pil_img.size
         prompt = build_prompt(task, category, bool(point_mode))
+        log_event(
+            logging.INFO,
+            "image_decoded",
+            request_id=request_id,
+            filename=filename,
+            bytes=len(image_bytes),
+            source_width=source_width_actual,
+            source_height=source_height_actual,
+            inference_width=inference_width,
+            inference_height=inference_height,
+            resized=resized,
+            source_image_sha256=source_hash,
+        )
 
         async with _model_lock:
             worker = await get_worker()
@@ -319,23 +486,41 @@ async def infer_image(
                     int(max_new_tokens),
                 )
             except Exception as exc:
+                log_event(
+                    logging.ERROR,
+                    "model_error",
+                    request_id=request_id,
+                    filename=filename,
+                    source_width=source_width_actual,
+                    source_height=source_height_actual,
+                    inference_width=inference_width,
+                    inference_height=inference_height,
+                    message=str(exc),
+                    exception_type=type(exc).__name__,
+                )
+                LOGGER.exception("model_error request_id=%s filename=%s", request_id, filename)
+                if torch.cuda.is_available():
+                    try:
+                        torch.cuda.empty_cache()
+                    except Exception:
+                        LOGGER.exception("cuda_empty_cache_failed request_id=%s", request_id)
                 return error_response(request_id, 500, "MODEL_ERROR", str(exc), True)
             model_ms = int((time.time() - model_started) * 1000)
 
         raw = result.get("answer", "")
-        parsed = parse_results(raw, width, height, category)
+        parsed = parse_results(raw, source_width_actual, source_height_actual, category)
         total_ms = int((time.time() - started) * 1000)
 
         content: Dict[str, Any] = {
             "request_id": request_id,
             "status": "ok",
             "image": {
-                "width": width,
-                "height": height,
-                "source_width": source_width or width,
-                "source_height": source_height or height,
-                "inference_width": width,
-                "inference_height": height,
+                "width": source_width_actual,
+                "height": source_height_actual,
+                "source_width": source_width or source_width_actual,
+                "source_height": source_height or source_height_actual,
+                "inference_width": inference_width,
+                "inference_height": inference_height,
                 "source_image_sha256": source_hash,
                 "inference_image_sha256": inference_hash,
             },
@@ -365,6 +550,22 @@ async def infer_image(
             },
             "error": None,
         }
+        _last_success_at = now_iso()
+        log_event(
+            logging.INFO,
+            "infer_complete",
+            request_id=request_id,
+            filename=filename,
+            detections=len(parsed["detections"]),
+            points=len(parsed["points"]),
+            warnings=len(parsed["parse_warnings"]),
+            total_ms=total_ms,
+            model_ms=model_ms,
+            source_width=source_width_actual,
+            source_height=source_height_actual,
+            inference_width=inference_width,
+            inference_height=inference_height,
+        )
         return JSONResponse(status_code=200, content=content)
     finally:
         _queue_slots.release()

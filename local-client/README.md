@@ -60,6 +60,14 @@ PYTHONPATH=local-client python3 -m la_batch.cli export \
   --formats xany,yolo,coco,voc,labelme,csv
 ```
 
+## Validate Existing Project
+
+```bash
+PYTHONPATH=local-client python3 -m la_batch.cli validate-project \
+  --project ./runs/demo \
+  --format text
+```
+
 ## Smoke Check
 
 ```bash

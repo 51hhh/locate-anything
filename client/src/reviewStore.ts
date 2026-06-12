@@ -1,6 +1,7 @@
 import type {
   CategoryMappingEntry,
   EvalLabelFile,
+  FinalLabelEdit,
   ReviewDecision,
   ReviewDecisionHistoryEntry,
   ReviewQualityPolicy,
@@ -13,6 +14,7 @@ export type StoredReviewState = {
   categoryMappings: CategoryMappingEntry[];
   decisionHistory: ReviewDecisionHistoryEntry[];
   qualityPolicy: ReviewQualityPolicy;
+  finalLabelEdits: FinalLabelEdit[];
 };
 
 const DB_NAME = "locate-anything-review";
@@ -66,6 +68,7 @@ export function emptyReviewState(): StoredReviewState {
       autoAcceptIou: 0.75,
       minBoxArea: 0,
     },
+    finalLabelEdits: [],
   };
 }
 
@@ -135,6 +138,7 @@ function normalizeState(value: unknown): StoredReviewState {
     categoryMappings: Array.isArray(parsed.categoryMappings) ? parsed.categoryMappings : [],
     decisionHistory: Array.isArray(parsed.decisionHistory) ? parsed.decisionHistory : [],
     qualityPolicy: normalizeQualityPolicy(parsed.qualityPolicy),
+    finalLabelEdits: Array.isArray(parsed.finalLabelEdits) ? parsed.finalLabelEdits : [],
   };
 }
 

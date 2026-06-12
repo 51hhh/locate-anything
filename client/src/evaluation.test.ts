@@ -237,6 +237,32 @@ describe("final labels", () => {
 
     expect(labels).toEqual(["accepted", "keep", "replacement"]);
   });
+
+  it("applies final label edits after review decisions", () => {
+    const accepted = shape("pred_accepted", "raw", [40, 40, 50, 50], "model");
+    const manual = labelFile("img", []);
+    const matches: EvalMatch[] = [
+      {
+        id: "fp_accept",
+        imageId: "img",
+        label: "raw",
+        status: "fp",
+        iou: 0,
+        pred: accepted,
+        decision: decision("fp_accept", "accept_model"),
+      },
+    ];
+
+    const edited = buildFinalLabelFiles([manual], matches, [
+      { shapeId: "final:pred_accepted", label: "approved", updatedAt: "2026-06-12T00:00:00.000Z" },
+    ]);
+    const deleted = buildFinalLabelFiles([manual], matches, [
+      { shapeId: "final:pred_accepted", deleted: true, updatedAt: "2026-06-12T00:00:00.000Z" },
+    ]);
+
+    expect(edited[0].shapes[0].label).toBe("approved");
+    expect(deleted[0].shapes).toHaveLength(0);
+  });
 });
 
 function makeFile(name: string, text: string, relativePath = name): File {

@@ -61,6 +61,11 @@ def main(argv: list[str] | None = None) -> int:
     project_server.add_argument("--allow-origin", action="append", default=[], help="Allowed browser origin. May be repeated or comma-separated.")
     project_server.set_defaults(func=cmd_project_server)
 
+    validate = sub.add_parser("validate-project", help="Validate a saved project directory")
+    validate.add_argument("--project", required=True, type=Path)
+    validate.add_argument("--format", choices=("json", "text"), default="json")
+    validate.set_defaults(func=cmd_validate_project)
+
     args = parser.parse_args(argv)
     return int(args.func(args) or 0)
 
@@ -156,12 +161,13 @@ def run_record(args: argparse.Namespace, project_dir: Path, record: dict, record
     if cached:
         reused = dict(cached)
         reused["request_id"] = record["image_id"]
+        inference_hash = reused.get("image", {}).get("inference_image_sha256") or source_hash
         record.update(
             {
                 "status": "skipped",
                 "attempts": 0,
                 "result": reused,
-                "inference_image_sha256": source_hash,
+                "inference_image_sha256": inference_hash,
                 "error": None,
                 "updated_at": now_iso(),
             }
@@ -288,6 +294,19 @@ def cmd_project_server(args: argparse.Namespace) -> int:
         allowed_origins=parse_allowed_origins(args.allow_origin),
     )
     return 0
+
+
+def cmd_validate_project(args: argparse.Namespace) -> int:
+    from .project_validation import validate_project
+
+    report = validate_project(args.project)
+    if args.format == "text":
+        print(f"{report['status']}: {report['errors']} errors / {report['warnings']} warnings")
+        for issue in report["issues"]:
+            print(f"{issue['severity']} {issue['code']}: {issue['message']}")
+    else:
+        print(json.dumps(report, ensure_ascii=False))
+    return 1 if report["status"] == "error" else 0
 
 
 def parse_formats(value: str) -> set[str]:

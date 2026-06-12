@@ -14,3 +14,7 @@ PYTHONPATH=local-client python3 -m la_batch.cli smoke \
   --mode "${MODE:-hybrid}" \
   --max-new-tokens "${MAX_NEW_TOKENS:-4096}" \
   --min-marks "${MIN_MARKS:-1}"
+
+PYTHONPATH=local-client python3 -m la_batch.cli validate-project \
+  --project "${OUT}" \
+  --format text

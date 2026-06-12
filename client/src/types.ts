@@ -10,10 +10,39 @@ export type TaskDefault = {
 
 export type HealthResponse = {
   status: "ok" | "error";
+  api_version?: string;
+  time?: string;
   model_loaded: boolean;
   model_name: string;
+  model_path?: string;
+  model_exists?: boolean;
   device: string;
+  cuda_available?: boolean;
+  gpu?: {
+    available: boolean;
+    device_index?: number;
+    name?: string;
+    capability?: number[];
+    memory_allocated_mb?: number;
+    memory_reserved_mb?: number;
+    memory_total_mb?: number;
+    error?: string;
+  };
   queue_depth: number;
+  max_queue_size?: number;
+  max_decode_pixels?: number;
+  max_inference_pixels?: number;
+  max_inference_side?: number;
+  request_count?: number;
+  last_success_at?: string | null;
+  last_error?: {
+    request_id?: string | null;
+    status_code?: number;
+    code?: string;
+    message?: string;
+    retryable?: boolean;
+    created_at?: string;
+  } | null;
 };
 
 export type CapabilitiesResponse = {

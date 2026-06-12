@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Checkbox } from "@cloudflare/kumo/components/checkbox";
 import { Input } from "@cloudflare/kumo/components/input";
+import { Select } from "@cloudflare/kumo/components/select";
 import { Table } from "@cloudflare/kumo/components/table";
 import { Tabs } from "@cloudflare/kumo/components/tabs";
 import {
@@ -29,6 +30,7 @@ import type {
   EvalStatusSummary,
   EvalThresholdSummary,
   EvalTotals,
+  FinalLabelEditPatch,
   ImportSummary,
   ReviewDecisionHistoryEntry,
   ReviewDecisionType,
@@ -36,11 +38,13 @@ import type {
 } from "./evaluation";
 
 type ReviewView = "all" | "images" | "needs_review" | "current_errors" | "matched" | "fp" | "fn" | "conflicts" | "reviewed";
+export type ReviewSort = "priority" | "image" | "iou_low" | "iou_high" | "label";
 const MATCH_PAGE_SIZE = 300;
 
 export function ReviewPage({
   batchItems,
   manualLabels,
+  finalLabels,
   matches,
   totals,
   thresholdSummary,
@@ -70,9 +74,11 @@ export function ReviewPage({
   onResetCategoryMappings,
   onQualityPolicyChange,
   onPatchManualShapeFlags,
+  onPatchFinalLabelEdit,
 }: {
   batchItems: BatchItem[];
   manualLabels: EvalLabelFile[];
+  finalLabels: EvalLabelFile[];
   matches: EvalMatch[];
   totals: EvalTotals;
   thresholdSummary: EvalThresholdSummary[];
@@ -102,8 +108,10 @@ export function ReviewPage({
   onResetCategoryMappings: () => void;
   onQualityPolicyChange: (patch: Partial<ReviewQualityPolicy>) => void;
   onPatchManualShapeFlags: (shapeId: string, patch: { ignored?: boolean; difficult?: boolean; crowd?: boolean }) => void;
+  onPatchFinalLabelEdit: (shapeId: string, patch: FinalLabelEditPatch) => void;
 }) {
   const [view, setView] = useState<ReviewView>("needs_review");
+  const [sort, setSort] = useState<ReviewSort>("priority");
   const [visibleLimit, setVisibleLimit] = useState(MATCH_PAGE_SIZE);
   const anchorMatch = useMemo(
     () => matches.find((match) => match.id === selectedMatchId) ?? null,
@@ -114,7 +122,11 @@ export function ReviewPage({
     () => filterMatches(matches, view, currentImageId, qualityPolicy.autoAcceptIou),
     [currentImageId, matches, qualityPolicy.autoAcceptIou, view],
   );
-  const renderedMatches = useMemo(() => visibleMatches.slice(0, visibleLimit), [visibleLimit, visibleMatches]);
+  const sortedVisibleMatches = useMemo(
+    () => sortReviewMatches(visibleMatches, sort, qualityPolicy.autoAcceptIou),
+    [qualityPolicy.autoAcceptIou, sort, visibleMatches],
+  );
+  const renderedMatches = useMemo(() => sortedVisibleMatches.slice(0, visibleLimit), [sortedVisibleMatches, visibleLimit]);
   const imageRows = useMemo(() => imageSummaries(matches), [matches]);
   const categoryRows = useMemo(
     () => [...categorySummary]
@@ -131,8 +143,8 @@ export function ReviewPage({
     [iouBuckets],
   );
   const selectedMatch = useMemo(
-    () => visibleMatches.find((match) => match.id === selectedMatchId) ?? visibleMatches[0] ?? anchorMatch ?? matches[0] ?? null,
-    [anchorMatch, matches, selectedMatchId, visibleMatches],
+    () => sortedVisibleMatches.find((match) => match.id === selectedMatchId) ?? sortedVisibleMatches[0] ?? anchorMatch ?? matches[0] ?? null,
+    [anchorMatch, matches, selectedMatchId, sortedVisibleMatches],
   );
   const highIouTpMatches = useMemo(
     () => matches.filter((match) => match.status === "tp" && match.iou >= qualityPolicy.autoAcceptIou && !match.decision),
@@ -162,7 +174,7 @@ export function ReviewPage({
 
   useEffect(() => {
     setVisibleLimit(MATCH_PAGE_SIZE);
-  }, [currentImageId, view]);
+  }, [currentImageId, sort, view]);
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -282,6 +294,19 @@ export function ReviewPage({
             />
           </div>
           <div className="review-toolbar">
+            <Select
+              aria-label="Review sort"
+              size="sm"
+              value={sort}
+              onValueChange={(value) => setSort(value as ReviewSort)}
+              items={{
+                priority: "Priority",
+                image: "Image",
+                iou_low: "IoU low",
+                iou_high: "IoU high",
+                label: "Label",
+              }}
+            />
             <Button
               size="sm"
               variant="secondary"
@@ -425,10 +450,10 @@ export function ReviewPage({
                 ))}
               </Table.Body>
             </Table>
-            {!visibleMatches.length ? <div className="empty-result">No matches</div> : null}
-            {visibleMatches.length > renderedMatches.length ? (
+            {!sortedVisibleMatches.length ? <div className="empty-result">No matches</div> : null}
+            {sortedVisibleMatches.length > renderedMatches.length ? (
               <div className="table-more-row">
-                <span>Showing {renderedMatches.length} of {visibleMatches.length}</span>
+                <span>Showing {renderedMatches.length} of {sortedVisibleMatches.length}</span>
                 <Button size="sm" variant="secondary" onClick={() => setVisibleLimit((value) => value + MATCH_PAGE_SIZE)}>
                   Show more
                 </Button>
@@ -440,9 +465,11 @@ export function ReviewPage({
           <ReviewPreview
             match={selectedMatch}
             matches={matches}
+            finalLabels={finalLabels}
             batchItems={batchItems}
             onDecision={onDecision}
             onPatchManualShapeFlags={onPatchManualShapeFlags}
+            onPatchFinalLabelEdit={onPatchFinalLabelEdit}
           />
         </div>
       </section>
@@ -657,16 +684,21 @@ export function ReviewPage({
 function ReviewPreview({
   match,
   matches,
+  finalLabels,
   batchItems,
   onDecision,
   onPatchManualShapeFlags,
+  onPatchFinalLabelEdit,
 }: {
   match: EvalMatch | null;
   matches: EvalMatch[];
+  finalLabels: EvalLabelFile[];
   batchItems: BatchItem[];
   onDecision: (match: EvalMatch, type: ReviewDecisionType) => void;
   onPatchManualShapeFlags: (shapeId: string, patch: { ignored?: boolean; difficult?: boolean; crowd?: boolean }) => void;
+  onPatchFinalLabelEdit: (shapeId: string, patch: FinalLabelEditPatch) => void;
 }) {
+  const [previewMode, setPreviewMode] = useState<"compare" | "final">("compare");
   const [url, setUrl] = useState<string | null>(null);
   const [size, setSize] = useState({ width: 0, height: 0 });
   const item = useMemo(() => findBatchItem(match, batchItems), [batchItems, match]);
@@ -674,10 +706,16 @@ function ReviewPreview({
     () => matches.filter((itemMatch) => itemMatch.imageId === match?.imageId),
     [matches, match?.imageId],
   );
+  const finalFile = useMemo(
+    () => finalLabels.find((file) => file.imageId === match?.imageId) ?? null,
+    [finalLabels, match?.imageId],
+  );
   const overlaySize = match?.gt
     ? { width: match.gt.imageWidth, height: match.gt.imageHeight }
     : match?.pred
       ? { width: match.pred.imageWidth, height: match.pred.imageHeight }
+      : finalFile
+        ? { width: finalFile.imageWidth, height: finalFile.imageHeight }
       : size;
 
   useEffect(() => {
@@ -697,6 +735,15 @@ function ReviewPreview({
         <h2>Review</h2>
         <span>{match?.imageId || "none"}</span>
       </div>
+      <Tabs
+        size="sm"
+        value={previewMode}
+        onValueChange={(value) => setPreviewMode(value as "compare" | "final")}
+        tabs={[
+          { value: "compare", label: "Compare" },
+          { value: "final", label: `Final ${finalFile?.shapes.length ?? 0}` },
+        ]}
+      />
       {url ? (
         <div className="queue-preview-stage review-preview-stage">
           <div className="queue-preview-image-wrap">
@@ -716,10 +763,14 @@ function ReviewPreview({
                 viewBox={`0 0 ${overlaySize.width} ${overlaySize.height}`}
                 preserveAspectRatio="none"
               >
-                {imageMatches.flatMap((itemMatch) => [
-                  itemMatch.gt ? <ReviewBox key={`${itemMatch.id}-gt`} shape={itemMatch.gt} selected={itemMatch.id === match?.id} type="manual" /> : null,
-                  itemMatch.pred ? <ReviewBox key={`${itemMatch.id}-pred`} shape={itemMatch.pred} selected={itemMatch.id === match?.id} type="model" /> : null,
-                ])}
+                {previewMode === "final"
+                  ? finalFile?.shapes.map((shape) => (
+                    <ReviewBox key={shape.id} shape={shape} selected={shape.id === match?.gt?.id || shape.id === `final:${match?.pred?.id}`} type="final" />
+                  ))
+                  : imageMatches.flatMap((itemMatch) => [
+                    itemMatch.gt ? <ReviewBox key={`${itemMatch.id}-gt`} shape={itemMatch.gt} selected={itemMatch.id === match?.id} type="manual" /> : null,
+                    itemMatch.pred ? <ReviewBox key={`${itemMatch.id}-pred`} shape={itemMatch.pred} selected={itemMatch.id === match?.id} type="model" /> : null,
+                  ])}
               </svg>
             ) : null}
           </div>
@@ -730,7 +781,52 @@ function ReviewPreview({
         </div>
       )}
 
-      {match ? (
+      {previewMode === "final" ? (
+        <div className="final-label-panel">
+          <div className="summary-panel-head">
+            <h3>Final labels</h3>
+            <span>{finalFile?.shapes.length ?? 0} shapes</span>
+          </div>
+          <div className="final-label-list">
+            {finalFile?.shapes.map((shape) => {
+              return (
+                <div key={shape.id} className="final-label-row">
+                  <Input
+                    aria-label={`Final label ${shape.id}`}
+                    size="sm"
+                    value={shape.label}
+                    onChange={(event) => onPatchFinalLabelEdit(shape.id, { label: event.currentTarget.value })}
+                  />
+                  <Checkbox
+                    label="Ignore"
+                    checked={Boolean(shape.ignored)}
+                    onCheckedChange={(checked) => onPatchFinalLabelEdit(shape.id, { ignored: Boolean(checked) })}
+                  />
+                  <Checkbox
+                    label="Difficult"
+                    checked={Boolean(shape.difficult)}
+                    onCheckedChange={(checked) => onPatchFinalLabelEdit(shape.id, { difficult: Boolean(checked) })}
+                  />
+                  <Checkbox
+                    label="Crowd"
+                    checked={Boolean(shape.crowd)}
+                    onCheckedChange={(checked) => onPatchFinalLabelEdit(shape.id, { crowd: Boolean(checked) })}
+                  />
+                  <Button
+                    size="sm"
+                    variant="secondary-destructive"
+                    icon={<XCircle size={14} />}
+                    onClick={() => onPatchFinalLabelEdit(shape.id, { deleted: true })}
+                  >
+                    Delete
+                  </Button>
+                </div>
+              );
+            })}
+            {!finalFile?.shapes.length ? <div className="empty-result">No final labels for this image</div> : null}
+          </div>
+        </div>
+      ) : match ? (
         <div className="decision-panel">
           <div>
             <span className={`status-chip ${match.status}`}>{statusLabel(match.status)}</span>
@@ -783,7 +879,15 @@ function ReviewPreview({
   );
 }
 
-function ReviewBox({ shape, selected, type }: { shape: { label: string; bbox?: [number, number, number, number] }; selected: boolean; type: "manual" | "model" }) {
+function ReviewBox({
+  shape,
+  selected,
+  type,
+}: {
+  shape: { label: string; bbox?: [number, number, number, number] };
+  selected: boolean;
+  type: "manual" | "model" | "final";
+}) {
   if (!shape.bbox) return null;
   const [x1, y1, x2, y2] = shape.bbox;
   return (
@@ -835,6 +939,35 @@ function filterMatches(matches: EvalMatch[], view: ReviewView, currentImageId?: 
     });
   }
   return matches.filter((match) => !match.decision && (match.status !== "tp" || match.iou < autoAcceptIou));
+}
+
+export function sortReviewMatches(matches: EvalMatch[], sort: ReviewSort, autoAcceptIou = 0.75) {
+  return [...matches].sort((a, b) => {
+    if (sort === "priority") {
+      const delta = reviewPriority(a, autoAcceptIou) - reviewPriority(b, autoAcceptIou);
+      if (delta) return delta;
+    } else if (sort === "iou_low") {
+      const delta = a.iou - b.iou;
+      if (delta) return delta;
+    } else if (sort === "iou_high") {
+      const delta = b.iou - a.iou;
+      if (delta) return delta;
+    } else if (sort === "label") {
+      const delta = a.label.localeCompare(b.label);
+      if (delta) return delta;
+    }
+    return a.imageId.localeCompare(b.imageId) || reviewPriority(a, autoAcceptIou) - reviewPriority(b, autoAcceptIou) || a.label.localeCompare(b.label);
+  });
+}
+
+function reviewPriority(match: EvalMatch, autoAcceptIou: number) {
+  const reviewedOffset = match.decision ? 10 : 0;
+  if (match.status === "label_conflict") return reviewedOffset + 0;
+  if (match.status === "fp") return reviewedOffset + 1;
+  if (match.status === "fn") return reviewedOffset + 2;
+  if (match.status === "tp" && match.iou < autoAcceptIou) return reviewedOffset + 3;
+  if (match.status === "tp") return reviewedOffset + 5;
+  return reviewedOffset + 9;
 }
 
 function needsReviewCount(matches: EvalMatch[], autoAcceptIou: number) {

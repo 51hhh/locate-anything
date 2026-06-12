@@ -385,14 +385,14 @@ Content-Type: multipart/form-data
 
 - 业务层不限制图片格式、尺寸和宽高比例。
 - 推理端只要求图片能够被正常解码为 RGB 图像。
-- 推理端不主动压缩、不主动缩放、不主动裁剪原图。
+- 推理端可按 `MAX_INFERENCE_PIXELS` / `MAX_INFERENCE_SIDE` 做内存保护缩放，但不裁剪原图。
 - 如果图片无法解码，返回 `INVALID_IMAGE`。
-- 客户端可自行做压缩或 resize，但必须记录原始图片尺寸和推理图片尺寸。
-- 默认坐标基于实际送入推理端的图片尺寸计算。
+- 客户端也可自行做压缩或 resize，但必须记录原始图片尺寸和推理图片尺寸。
+- 返回坐标映射到 `source_width` / `source_height`，用于直接叠加到本地原图预览。
 - 必须区分原始图片和实际推理图片。
 - `source_image_sha256` 表示本地原始文件 hash。
-- `inference_image_sha256` 表示实际上传到推理端的图片内容 hash。
-- 如果客户端没有压缩或 resize，两者可以相同。
+- `inference_image_sha256` 表示实际送入模型的 RGB 图像 hash。
+- 只要发生服务端缩放、解码重采样或 hash 口径不同，两者就应不同。
 
 实现层安全护栏：
 

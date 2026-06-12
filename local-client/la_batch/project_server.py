@@ -78,6 +78,7 @@ def summarize_project(project_dir: Path) -> dict[str, Any]:
             "manifest": (project_dir / "manifest.jsonl").exists(),
             "predictions": (project_dir / "predictions.jsonl").exists(),
             "report": (project_dir / "eval" / "report.json").exists(),
+            "validation": (project_dir / "eval" / "validation.json").exists(),
             "matches": (project_dir / "eval" / "matches.jsonl").exists(),
             "category_summary": (project_dir / "eval" / "category_summary.json").exists(),
         },

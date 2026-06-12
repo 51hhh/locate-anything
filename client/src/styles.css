@@ -224,6 +224,48 @@ h3 {
   gap: 10px;
 }
 
+.queue-progress {
+  display: grid;
+  gap: 8px;
+  border: 1px solid #dfdfdf;
+  border-radius: 8px;
+  background: #fff;
+  padding: 12px;
+}
+
+.queue-progress-head {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  gap: 12px;
+  align-items: center;
+  color: #646464;
+  font-size: 12px;
+}
+
+.queue-progress-head strong {
+  color: #151515;
+  font-size: 13px;
+}
+
+.queue-progress-track {
+  height: 8px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: #ececec;
+}
+
+.queue-progress-fill {
+  height: 100%;
+  min-width: 0;
+  border-radius: inherit;
+  background: #2563eb;
+  transition: width 160ms ease;
+}
+
+.queue-progress.compact {
+  padding: 9px;
+}
+
 .queue-metrics div,
 .review-metrics div,
 .import-summary div {
@@ -307,6 +349,12 @@ h3 {
   stroke-width: 3;
 }
 
+.review-box.final rect {
+  fill: rgba(37, 99, 235, 0.1);
+  stroke: #2563eb;
+  stroke-width: 3;
+}
+
 .review-box.selected rect {
   stroke-width: 5;
 }
@@ -319,11 +367,45 @@ h3 {
   fill: #713f12;
 }
 
+.review-box.final text {
+  fill: #1e3a8a;
+}
+
 .decision-panel {
   display: grid;
   gap: 10px;
   border-top: 1px solid #e5e5e5;
   padding-top: 10px;
+}
+
+.final-label-panel {
+  display: grid;
+  gap: 10px;
+  border-top: 1px solid #e5e5e5;
+  padding-top: 10px;
+}
+
+.final-label-list {
+  display: grid;
+  gap: 8px;
+  max-height: 280px;
+  overflow: auto;
+}
+
+.final-label-row {
+  display: grid;
+  grid-template-columns: minmax(120px, 1fr) auto auto auto auto;
+  gap: 8px;
+  align-items: center;
+  min-width: 0;
+  border: 1px solid #ececec;
+  border-radius: 8px;
+  background: #fff;
+  padding: 8px;
+}
+
+.final-label-row [data-kumo-component="Input"] {
+  min-width: 0;
 }
 
 .decision-panel > div:first-child {
@@ -355,6 +437,10 @@ h3 {
   flex-wrap: wrap;
   gap: 8px;
   margin-left: auto;
+}
+
+.review-toolbar [data-kumo-component="Select"][data-kumo-part="trigger"] {
+  width: 124px;
 }
 
 .table-more-row {
@@ -544,6 +630,14 @@ h3 {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
+}
+
+.validation-issue-list div {
+  align-items: flex-start;
+}
+
+.validation-issue-list span:last-child {
   min-width: 0;
 }
 

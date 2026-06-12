@@ -23,6 +23,7 @@ import {
   Save,
   Server,
   Square,
+  Trash2,
   Upload,
 } from "lucide-react";
 import { getCapabilities, getHealth, inferImage, LocateApiError } from "./api";
@@ -34,12 +35,19 @@ import {
   buildXAnyZip,
   downloadBlob,
   entriesFromFiles,
+  findImageFile,
   hydrateBatchItems,
+  indexImageFiles,
   parseManifestJsonl,
   sha256File,
   type BatchItem,
   type ManifestEntry,
 } from "./batch";
+import {
+  loadStoredBatchState,
+  saveStoredBatchState,
+  type HistoryEntry,
+} from "./batchStore";
 import {
   collectCategoryMappings,
   resetCategoryMappings,
@@ -60,7 +68,8 @@ import {
   type CategoryMappingEntry,
   type EvalLabelFile,
   type EvalMatch,
-  type EvalTotals,
+  type FinalLabelEdit,
+  type FinalLabelEditPatch,
   type ImportSummary,
   type ReviewDecision,
   type ReviewDecisionHistoryEntry,
@@ -82,6 +91,7 @@ import {
   type SidecarHealth,
   type SidecarProjectSummary,
 } from "./projectSidecar";
+import { validateReviewProject, type ProjectValidationReport } from "./projectValidation";
 import { ReviewPage } from "./ReviewPage";
 import { clearStoredReviewState, loadStoredReviewState, saveStoredReviewState } from "./reviewStore";
 import type {
@@ -103,17 +113,6 @@ const IMAGE_EXTENSIONS = new Set([".jpg", ".jpeg", ".png", ".webp", ".bmp", ".ti
 
 type PageKey = "infer" | "queue" | "review" | "projects";
 type QueueView = "all" | "processing" | "pending" | "completed" | "failed";
-
-type HistoryEntry = {
-  id: string;
-  imageId: string;
-  task: TaskName;
-  status: "completed" | "failed" | "skipped";
-  boxes: number;
-  points: number;
-  createdAt: string;
-  message?: string;
-};
 
 type ProjectRecord = {
   image_id: string;
@@ -184,6 +183,7 @@ export function App() {
   const [batchImages, setBatchImages] = useState<File[]>([]);
   const [manifestEntries, setManifestEntries] = useState<ManifestEntry[]>([]);
   const [manifestProvided, setManifestProvided] = useState(false);
+  const [batchStoreLoaded, setBatchStoreLoaded] = useState(false);
   const [page, setPage] = useState<PageKey>("infer");
   const [queueView, setQueueView] = useState<QueueView>("all");
   const [historyItems, setHistoryItems] = useState<HistoryEntry[]>([]);
@@ -192,6 +192,7 @@ export function App() {
   const [reviewDecisions, setReviewDecisions] = useState<ReviewDecision[]>([]);
   const [reviewHistory, setReviewHistory] = useState<ReviewDecisionHistoryEntry[]>([]);
   const [categoryMappings, setCategoryMappings] = useState<CategoryMappingEntry[]>([]);
+  const [finalLabelEdits, setFinalLabelEdits] = useState<FinalLabelEdit[]>([]);
   const [qualityPolicy, setQualityPolicy] = useState<ReviewQualityPolicy>({ autoAcceptIou: 0.75, minBoxArea: 0 });
   const [iouThreshold, setIouThreshold] = useState(0.5);
   const [reviewStoreLoaded, setReviewStoreLoaded] = useState(false);
@@ -208,6 +209,7 @@ export function App() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const manifestInputRef = useRef<HTMLInputElement | null>(null);
   const imageSetInputRef = useRef<HTMLInputElement | null>(null);
+  const projectImageInputRef = useRef<HTMLInputElement | null>(null);
   const manualLabelInputRef = useRef<HTMLInputElement | null>(null);
   const resultPanelRef = useRef<HTMLElement | null>(null);
   const batchPanelRef = useRef<HTMLElement | null>(null);
@@ -261,6 +263,7 @@ export function App() {
         setCategoryMappings(stored.categoryMappings);
         setQualityPolicy(stored.qualityPolicy);
         setIouThreshold(stored.iouThreshold);
+        setFinalLabelEdits(stored.finalLabelEdits);
         setReviewStoreLoaded(true);
       })
       .catch((err) => {
@@ -284,13 +287,56 @@ export function App() {
         categoryMappings,
         decisionHistory: reviewHistory,
         qualityPolicy,
+        finalLabelEdits,
       }).catch((err) => {
         setError(errorMessage(err));
         setStatus("Review project save failed");
       });
     }, 250);
     return () => window.clearTimeout(handle);
-  }, [categoryMappings, iouThreshold, manualLabels, qualityPolicy, reviewDecisions, reviewHistory, reviewStoreLoaded]);
+  }, [categoryMappings, finalLabelEdits, iouThreshold, manualLabels, qualityPolicy, reviewDecisions, reviewHistory, reviewStoreLoaded]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void loadStoredBatchState()
+      .then((stored) => {
+        if (cancelled) return;
+        setBatchItems(stored.batchItems);
+        setBatchStatus(stored.batchItems.length ? stored.batchStatus || `${stored.batchItems.length} queue items restored` : "No batch loaded");
+        setBatchImages(stored.batchImages);
+        setManifestEntries(stored.manifestEntries);
+        setManifestProvided(stored.manifestProvided);
+        setHistoryItems(stored.historyItems);
+        setBatchStoreLoaded(true);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setError(errorMessage(err));
+        setBatchStatus("Batch restore failed");
+        setBatchStoreLoaded(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!batchStoreLoaded) return;
+    const handle = window.setTimeout(() => {
+      void saveStoredBatchState({
+        batchItems,
+        batchStatus,
+        batchImages,
+        manifestEntries,
+        manifestProvided,
+        historyItems,
+      }).catch((err) => {
+        setError(errorMessage(err));
+        setBatchStatus("Batch save failed");
+      });
+    }, 500);
+    return () => window.clearTimeout(handle);
+  }, [batchImages, batchItems, batchStatus, batchStoreLoaded, historyItems, manifestEntries, manifestProvided]);
 
   useEffect(() => {
     if (!selectedFile) {
@@ -412,7 +458,9 @@ export function App() {
   const rebuildBatch = (entries: ManifestEntry[], files: File[]) => {
     const hydrated = hydrateBatchItems(entries, files);
     setBatchItems(hydrated);
-    setBatchStatus(`${hydrated.length} queued, ${hydrated.filter((item) => !item.file).length} missing images`);
+    const skipped = hydrated.filter((item) => item.status === "skipped").length;
+    const missing = hydrated.filter((item) => !item.file && item.status !== "skipped").length;
+    setBatchStatus(`${hydrated.length} queued, ${missing} missing images, ${skipped} skipped`);
   };
 
   const handleManifestFile = async (file: File | undefined) => {
@@ -452,6 +500,45 @@ export function App() {
     if (imageSetInputRef.current) imageSetInputRef.current.value = "";
   };
 
+  const handleProjectImageFiles = (fileList: FileList | null) => {
+    if (batchBusy) {
+      setBatchStatus("Stop batch before binding project images");
+      if (projectImageInputRef.current) projectImageInputRef.current.value = "";
+      return;
+    }
+    const files = [...(fileList ?? [])].filter(isImageFile);
+    if (!files.length) return;
+    if (!batchItems.length) {
+      handleImageFiles(fileList);
+      if (projectImageInputRef.current) projectImageInputRef.current.value = "";
+      return;
+    }
+
+    const index = indexImageFiles(files);
+    let bound = 0;
+    let missing = 0;
+    const nextItems = batchItems.map((item) => {
+      const file = findImageFile(item.entry, index);
+      if (!file) {
+        if (!item.file) missing += 1;
+        return item;
+      }
+      bound += 1;
+      const missingImageError = item.error?.startsWith("image not selected:");
+      return {
+        ...item,
+        file,
+        status: item.status === "failed" && missingImageError ? "pending" as const : item.status,
+        error: missingImageError ? undefined : item.error,
+      };
+    });
+    setBatchImages(files);
+    setBatchItems(nextItems);
+    setBatchStatus(`${bound} local images bound, ${missing} still missing`);
+    setError(null);
+    if (projectImageInputRef.current) projectImageInputRef.current.value = "";
+  };
+
   const runBatch = async () => {
     if (batchBusy) return;
 
@@ -480,11 +567,12 @@ export function App() {
         const sourceHash = await sha256File(item.file);
         const cached = resultByHash.get(sourceHash);
         if (cached) {
+          const cachedInferenceHash = cached.image.inference_image_sha256 || sourceHash;
           patchBatchItem(item.id, {
             status: "skipped",
             attempts: 0,
             sourceHash,
-            inferenceHash: sourceHash,
+            inferenceHash: cachedInferenceHash,
             result: { ...cached, request_id: item.entry.image_id },
             error: undefined,
           });
@@ -579,6 +667,29 @@ export function App() {
     setBatchStatus("Stopping");
   };
 
+  const clearBatchQueue = () => {
+    if (batchBusy) return;
+    setBatchItems([]);
+    setBatchImages([]);
+    setManifestEntries([]);
+    setManifestProvided(false);
+    setSelectedQueueItemId(null);
+    setQueueView("all");
+    setBatchStatus("Queue cleared");
+    setError(null);
+    void saveStoredBatchState({
+      batchItems: [],
+      batchStatus: "Queue cleared",
+      batchImages: [],
+      manifestEntries: [],
+      manifestProvided: false,
+      historyItems,
+    }).catch((err) => {
+      setError(errorMessage(err));
+      setBatchStatus("Batch save failed");
+    });
+  };
+
   const exportPredictions = () => {
     downloadBlob("predictions.jsonl", `${buildPredictionsJsonl(batchItems)}\n`, "application/x-ndjson");
   };
@@ -650,11 +761,21 @@ export function App() {
     setError(null);
     setSidecarStatus("Saving project");
     try {
-      const snapshot = createReviewSnapshot(iouThreshold, manualLabels, activeReviewDecisions, evaluation, categoryMappings, activeReviewHistory, qualityPolicy);
+      const snapshot = createReviewSnapshot(
+        iouThreshold,
+        manualLabels,
+        activeReviewDecisions,
+        evaluation,
+        categoryMappings,
+        activeReviewHistory,
+        qualityPolicy,
+        finalLabelEdits,
+      );
       const files = buildReviewProjectFiles(snapshot, {
         batchItems,
         categoryMappings,
-        finalLabels: buildFinalLabelFiles(manualLabels, evaluation.matches),
+        finalLabels,
+        validation: projectValidation,
       });
       const saved = await saveProjectSidecarFiles(sidecarConfig(), project, files);
       setSidecarSummary(saved.summary);
@@ -711,6 +832,7 @@ export function App() {
     setReviewDecisions(snapshot.decisions);
     setReviewHistory(snapshot.decisionHistory ?? []);
     setCategoryMappings(snapshot.categoryMappings ?? []);
+    setFinalLabelEdits(snapshot.finalLabelEdits ?? []);
     setQualityPolicy(snapshot.qualityPolicy);
     setIouThreshold(snapshot.iouThreshold);
     setImportSummary({
@@ -809,11 +931,29 @@ export function App() {
     setStatus("Manual label flags updated");
   };
 
+  const patchFinalLabelEdit = (shapeId: string, patch: FinalLabelEditPatch) => {
+    setFinalLabelEdits((edits) => {
+      const current = edits.find((edit) => edit.shapeId === shapeId);
+      const next: FinalLabelEdit = {
+        ...current,
+        shapeId,
+        ...patch,
+        updatedAt: new Date().toISOString(),
+      };
+      return [
+        next,
+        ...edits.filter((edit) => edit.shapeId !== shapeId),
+      ];
+    });
+    setStatus("Final label updated");
+  };
+
   const clearManualLabels = () => {
     setManualLabels([]);
     setReviewDecisions([]);
     setReviewHistory([]);
     setCategoryMappings([]);
+    setFinalLabelEdits([]);
     setQualityPolicy({ autoAcceptIou: 0.75, minBoxArea: 0 });
     setImportSummary(null);
     setSelectedReviewMatchId(null);
@@ -834,20 +974,29 @@ export function App() {
   };
 
   const exportFinalLabels = async () => {
-    const finalLabels = buildFinalLabelFiles(manualLabels, evaluation.matches);
     const blob = await buildDatasetExportZip(finalLabels, categoryMappings);
     downloadBlob("locate-anything-final-labels.zip", blob, "application/zip");
   };
 
   const saveReviewProject = async () => {
-    const snapshot = createReviewSnapshot(iouThreshold, manualLabels, activeReviewDecisions, evaluation, categoryMappings, activeReviewHistory, qualityPolicy);
+    const snapshot = createReviewSnapshot(
+      iouThreshold,
+      manualLabels,
+      activeReviewDecisions,
+      evaluation,
+      categoryMappings,
+      activeReviewHistory,
+      qualityPolicy,
+      finalLabelEdits,
+    );
     try {
       if ("showDirectoryPicker" in window) {
         const handle = await (window as WindowWithDirectoryPicker).showDirectoryPicker({ mode: "readwrite" });
         await writeReviewProject(handle, snapshot, {
           batchItems,
           categoryMappings,
-          finalLabels: buildFinalLabelFiles(manualLabels, evaluation.matches),
+          finalLabels,
+          validation: projectValidation,
         });
         setStatus("Project saved");
         return;
@@ -855,7 +1004,8 @@ export function App() {
       const blob = await buildReviewProjectZip(snapshot, {
         batchItems,
         categoryMappings,
-        finalLabels: buildFinalLabelFiles(manualLabels, evaluation.matches),
+        finalLabels,
+        validation: projectValidation,
       });
       downloadBlob("locate-anything-review-project.zip", blob, "application/zip");
       setStatus("Project archive downloaded");
@@ -882,6 +1032,7 @@ export function App() {
 
   const totalMarks = (result?.detections.length ?? 0) + (result?.points.length ?? 0);
   const batchCounts = useMemo(() => countBatch(batchItems), [batchItems]);
+  const batchProgress = useMemo(() => progressFromCounts(batchCounts), [batchCounts]);
   const completedBatchItems = batchItems.filter((item) => item.result);
   const modelName = capabilities?.model.name || health?.model_name || "LocateAnything-3B";
   const visibleQueueItems = useMemo(
@@ -908,6 +1059,36 @@ export function App() {
   const reviewReport = useMemo(
     () => buildReviewReport(evaluation, activeReviewDecisions),
     [activeReviewDecisions, evaluation],
+  );
+  const finalLabels = useMemo(
+    () => buildFinalLabelFiles(manualLabels, evaluation.matches, finalLabelEdits),
+    [evaluation.matches, finalLabelEdits, manualLabels],
+  );
+  const projectValidation = useMemo(
+    () => validateReviewProject({
+      batchItems,
+      manualLabels,
+      finalLabels,
+      matches: evaluation.matches,
+      totals: evaluation.totals,
+      decisions: reviewDecisions,
+      activeDecisions: activeReviewDecisions,
+      categoryMappings,
+      finalLabelEdits,
+      qualityPolicy,
+    }),
+    [
+      activeReviewDecisions,
+      batchItems,
+      categoryMappings,
+      evaluation.matches,
+      evaluation.totals,
+      finalLabelEdits,
+      finalLabels,
+      manualLabels,
+      qualityPolicy,
+      reviewDecisions,
+    ],
   );
 
   useEffect(() => {
@@ -1027,7 +1208,13 @@ export function App() {
             {health ? ` / ${health.model_loaded ? "loaded" : "not loaded"}` : ""}
           </span>
           <span>device: {health?.device || "unknown"}</span>
-          <span>queue: {health?.queue_depth ?? "n/a"}</span>
+          <span>queue: {health?.queue_depth ?? "n/a"}{health?.max_queue_size ? `/${health.max_queue_size}` : ""}</span>
+          {health?.gpu?.name ? (
+            <span>gpu: {health.gpu.name} {formatGpuMemory(health.gpu)}</span>
+          ) : null}
+          {health?.last_error ? (
+            <span>last error: {health.last_error.code || "error"}</span>
+          ) : null}
           {error ? (
             <span className="error-text">
               <AlertCircle size={14} />
@@ -1051,6 +1238,15 @@ export function App() {
           multiple
           {...({ webkitdirectory: "", directory: "" } as Record<string, string>)}
           onChange={(event) => handleImageFiles(event.currentTarget.files)}
+        />
+        <input
+          ref={projectImageInputRef}
+          className="hidden-file"
+          type="file"
+          accept="image/*"
+          multiple
+          {...({ webkitdirectory: "", directory: "" } as Record<string, string>)}
+          onChange={(event) => handleProjectImageFiles(event.currentTarget.files)}
         />
         <input
           ref={manualLabelInputRef}
@@ -1281,6 +1477,15 @@ export function App() {
                 >
                   Images
                 </Button>
+                <Button
+                  size="sm"
+                  variant="secondary-destructive"
+                  icon={<Trash2 size={14} />}
+                  disabled={batchBusy || !batchItems.length}
+                  onClick={clearBatchQueue}
+                >
+                  Clear queue
+                </Button>
                 {batchBusy ? (
                   <Button size="sm" variant="secondary-destructive" icon={<Square size={14} />} onClick={stopBatch}>
                     Stop
@@ -1314,6 +1519,17 @@ export function App() {
                 <div>
                   <span>failed</span>
                   <strong>{batchCounts.failed}</strong>
+                </div>
+              </div>
+
+              <div className="queue-progress compact" aria-label={`Batch progress ${batchProgress.percent}%`}>
+                <div className="queue-progress-head">
+                  <span>Progress</span>
+                  <strong>{batchProgress.done}/{batchProgress.total}</strong>
+                  <span>{batchProgress.percent}%</span>
+                </div>
+                <div className="queue-progress-track">
+                  <div className="queue-progress-fill" style={{ width: `${batchProgress.percent}%` }} />
                 </div>
               </div>
 
@@ -1372,6 +1588,7 @@ export function App() {
             batchItems={visibleQueueItems}
             allBatchItems={batchItems}
             batchCounts={batchCounts}
+            batchProgress={batchProgress}
             queueView={queueView}
             setQueueView={setQueueView}
             selectedItem={selectedVisibleQueueItem}
@@ -1386,6 +1603,7 @@ export function App() {
             onLoadImages={() => imageSetInputRef.current?.click()}
             onRun={() => void runBatch()}
             onStop={stopBatch}
+            onClearQueue={clearBatchQueue}
             onExportPredictions={exportPredictions}
             onExportCategories={exportCategories}
             onExportXAny={() => void exportXAny()}
@@ -1394,6 +1612,7 @@ export function App() {
           <ReviewPage
             batchItems={batchItems}
             manualLabels={manualLabels}
+            finalLabels={finalLabels}
             matches={evaluation.matches}
             totals={evaluation.totals}
             thresholdSummary={evaluation.thresholdSummary}
@@ -1424,6 +1643,7 @@ export function App() {
             onResetCategoryMappings={() => setCategoryMappings(resetCategoryMappings(manualLabels, batchItems))}
             onQualityPolicyChange={(patch) => setQualityPolicy((current) => ({ ...current, ...patch }))}
             onPatchManualShapeFlags={patchManualShapeFlags}
+            onPatchFinalLabelEdit={patchFinalLabelEdit}
           />
         ) : (
           <ProjectsPage
@@ -1439,12 +1659,13 @@ export function App() {
             sidecarBusy={sidecarBusy}
             sidecarStatus={sidecarStatus}
             batchCounts={batchCounts}
-            reviewTotals={evaluation.totals}
             activeDecisionCount={activeReviewDecisions.length}
+            validation={projectValidation}
             onConnect={() => void connectSidecar()}
             onRefresh={() => void connectSidecar()}
             onSave={() => void saveReviewProjectToSidecar()}
             onLoad={() => void loadReviewProjectFromSidecar()}
+            onBindImages={() => projectImageInputRef.current?.click()}
             onSelectProject={(name) => {
               setSidecarProject(name);
               void loadReviewProjectFromSidecar(name);
@@ -1460,6 +1681,7 @@ function QueuePage({
   batchItems,
   allBatchItems,
   batchCounts,
+  batchProgress,
   queueView,
   setQueueView,
   selectedItem,
@@ -1474,6 +1696,7 @@ function QueuePage({
   onLoadImages,
   onRun,
   onStop,
+  onClearQueue,
   onExportPredictions,
   onExportCategories,
   onExportXAny,
@@ -1481,6 +1704,7 @@ function QueuePage({
   batchItems: BatchItem[];
   allBatchItems: BatchItem[];
   batchCounts: ReturnType<typeof countBatch>;
+  batchProgress: ReturnType<typeof progressFromCounts>;
   queueView: QueueView;
   setQueueView: (view: QueueView) => void;
   selectedItem: BatchItem | null;
@@ -1495,11 +1719,13 @@ function QueuePage({
   onLoadImages: () => void;
   onRun: () => void;
   onStop: () => void;
+  onClearQueue: () => void;
   onExportPredictions: () => void;
   onExportCategories: () => void;
   onExportXAny: () => void;
 }) {
   const canRun = allBatchItems.some((item) => item.file && item.status !== "completed" && item.status !== "skipped");
+  const canClear = allBatchItems.length > 0 && !batchBusy;
   const queueTabs = [
     { value: "all", label: `All ${allBatchItems.length}` },
     { value: "processing", label: `Processing ${batchCounts.running}` },
@@ -1522,6 +1748,15 @@ function QueuePage({
           <Button size="sm" variant="secondary" icon={<FolderOpen size={14} />} disabled={batchBusy} onClick={onLoadImages}>
             Images
           </Button>
+          <Button
+            size="sm"
+            variant="secondary-destructive"
+            icon={<Trash2 size={14} />}
+            disabled={!canClear}
+            onClick={onClearQueue}
+          >
+            Clear queue
+          </Button>
           {batchBusy ? (
             <Button size="sm" variant="secondary-destructive" icon={<Square size={14} />} onClick={onStop}>
               Stop
@@ -1531,6 +1766,17 @@ function QueuePage({
               Run batch
             </Button>
           )}
+        </div>
+      </div>
+
+      <div className="queue-progress" aria-label={`Batch progress ${batchProgress.percent}%`}>
+        <div className="queue-progress-head">
+          <span>Progress</span>
+          <strong>{batchProgress.done}/{batchProgress.total}</strong>
+          <span>{batchProgress.percent}%</span>
+        </div>
+        <div className="queue-progress-track">
+          <div className="queue-progress-fill" style={{ width: `${batchProgress.percent}%` }} />
         </div>
       </div>
 
@@ -1690,12 +1936,13 @@ function ProjectsPage({
   sidecarBusy,
   sidecarStatus,
   batchCounts,
-  reviewTotals,
   activeDecisionCount,
+  validation,
   onConnect,
   onRefresh,
   onSave,
   onLoad,
+  onBindImages,
   onSelectProject,
 }: {
   sidecarUrl: string;
@@ -1710,12 +1957,13 @@ function ProjectsPage({
   sidecarBusy: "connect" | "save" | "load" | null;
   sidecarStatus: string;
   batchCounts: ReturnType<typeof countBatch>;
-  reviewTotals: EvalTotals;
   activeDecisionCount: number;
+  validation: ProjectValidationReport;
   onConnect: () => void;
   onRefresh: () => void;
   onSave: () => void;
   onLoad: () => void;
+  onBindImages: () => void;
   onSelectProject: (name: string) => void;
 }) {
   return (
@@ -1737,6 +1985,9 @@ function ProjectsPage({
           </Button>
           <Button size="sm" variant="secondary" icon={<FolderOpen size={14} />} loading={sidecarBusy === "load"} onClick={onLoad}>
             Load local
+          </Button>
+          <Button size="sm" variant="secondary" icon={<ImageUp size={14} />} onClick={onBindImages}>
+            Bind images
           </Button>
         </div>
       </div>
@@ -1779,8 +2030,8 @@ function ProjectsPage({
           <strong>{activeDecisionCount}</strong>
         </div>
         <div>
-          <span>errors</span>
-          <strong>{reviewTotals.fp + reviewTotals.fn}</strong>
+          <span>validation</span>
+          <strong>{validation.errors}/{validation.warnings}</strong>
         </div>
       </div>
 
@@ -1829,7 +2080,7 @@ function ProjectsPage({
         <section className="queue-section">
           <div className="queue-section-head">
             <h2>Summary</h2>
-            <span>{sidecarSummary?.review?.saved_at || ""}</span>
+            <span className={`status-chip ${validationStatusClass(validation.status)}`}>{validation.status}</span>
           </div>
           <div className="project-summary-list">
             <SummaryLine label="project" value={sidecarSummary ? basename(sidecarSummary.project) : "none"} />
@@ -1840,9 +2091,30 @@ function ProjectsPage({
             <SummaryLine label="decisions" value={sidecarSummary?.review?.decisions ?? 0} />
             <SummaryLine label="precision" value={ratioFromUnknown(sidecarSummary?.evaluation?.precision)} />
             <SummaryLine label="recall" value={ratioFromUnknown(sidecarSummary?.evaluation?.recall)} />
+            <SummaryLine label="local images" value={`${validation.summary.localImages}/${validation.summary.manifestImages}`} />
+            <SummaryLine label="final labels" value={validation.summary.finalLabels} />
+            <SummaryLine label="stale decisions" value={validation.summary.staleDecisions} />
           </div>
         </section>
       </div>
+
+      <section className="queue-section">
+        <div className="queue-section-head">
+          <h2>Validation</h2>
+          <span>{validation.errors} errors / {validation.warnings} warnings</span>
+        </div>
+        <div className="issue-list validation-issue-list">
+          {validation.issues.slice(0, 24).map((issue, index) => (
+            <div key={`${issue.code}-${index}`}>
+              <span className={`status-chip ${validationStatusClass(issue.severity)}`}>{issue.severity}</span>
+              <code>{issue.code}</code>
+              <span>{issue.message}</span>
+              {issue.detail ? <span>{issue.detail}</span> : null}
+            </div>
+          ))}
+          {!validation.issues.length ? <div className="empty-result">No validation issues</div> : null}
+        </div>
+      </section>
     </section>
   );
 }
@@ -1986,6 +2258,16 @@ function countBatch(items: BatchItem[]) {
   );
 }
 
+function progressFromCounts(counts: ReturnType<typeof countBatch>) {
+  const total = counts.pending + counts.running + counts.completed + counts.failed + counts.skipped;
+  const done = counts.completed + counts.failed + counts.skipped;
+  return {
+    total,
+    done,
+    percent: total ? Math.round((done / total) * 100) : 0,
+  };
+}
+
 function filterQueueItems(items: BatchItem[], view: QueueView) {
   if (view === "all") return items;
   if (view === "processing") return items.filter((item) => item.status === "running");
@@ -2030,6 +2312,17 @@ function basename(path: string) {
 
 function ratioFromUnknown(value: unknown) {
   return typeof value === "number" && Number.isFinite(value) ? `${Math.round(value * 100)}%` : "0%";
+}
+
+function formatGpuMemory(gpu: NonNullable<HealthResponse["gpu"]>) {
+  if (typeof gpu.memory_reserved_mb !== "number" || typeof gpu.memory_total_mb !== "number") return "";
+  return `(${Math.round(gpu.memory_reserved_mb)}/${Math.round(gpu.memory_total_mb)} MB)`;
+}
+
+function validationStatusClass(value: string) {
+  if (value === "ok" || value === "info") return "completed";
+  if (value === "warning") return "fn";
+  return "failed";
 }
 
 async function loadSidecarProjectRecords(config: { baseUrl: string; token: string }, project: string) {
@@ -2107,6 +2400,7 @@ function reviewSnapshotFromText(text: string): ReviewProjectSnapshot | null {
     decisions: Array.isArray(parsed.decisions) ? parsed.decisions : [],
     decisionHistory: Array.isArray(parsed.decisionHistory) ? parsed.decisionHistory : [],
     categoryMappings: Array.isArray(parsed.categoryMappings) ? parsed.categoryMappings : [],
+    finalLabelEdits: Array.isArray(parsed.finalLabelEdits) ? parsed.finalLabelEdits : [],
     evaluation: parsed.evaluation ?? computeEvaluation([], [], 0.5, []),
   };
 }
@@ -2127,6 +2421,7 @@ type ReviewProjectExportContext = {
   batchItems: BatchItem[];
   categoryMappings: CategoryMappingEntry[];
   finalLabels: EvalLabelFile[];
+  validation?: ProjectValidationReport;
 };
 
 async function writeReviewProject(
@@ -2157,6 +2452,7 @@ function buildReviewProjectFiles(snapshot: ReviewProjectSnapshot, context: Revie
     { path: "predictions.jsonl", content: `${buildPredictionsJsonl(context.batchItems)}\n` },
     { path: "failed.jsonl", content: `${buildFailedJsonl(context.batchItems)}\n` },
     { path: "eval/report.json", content: `${JSON.stringify(report, null, 2)}\n` },
+    { path: "eval/validation.json", content: `${JSON.stringify(context.validation ?? null, null, 2)}\n` },
     { path: "eval/matches.jsonl", content: serializeJsonl(buildMatchRows(snapshot.evaluation.matches)) },
     { path: "eval/category_summary.json", content: `${JSON.stringify(buildCategorySummary(snapshot.evaluation.matches), null, 2)}\n` },
     { path: "review/decisions.jsonl", content: serializeJsonl(snapshot.decisions) },

@@ -23,6 +23,7 @@ The Web client stores review state in IndexedDB under `locate-anything-review`, 
 - manual standard labels
 - review decisions and undo history
 - category mappings
+- final-label edits
 - IoU threshold
 - quality policy (`autoAcceptIou`, `minBoxArea`)
 
@@ -36,6 +37,7 @@ project/
   failed.jsonl
   eval/
     report.json
+    validation.json
     matches.jsonl
     category_summary.json
   review/
@@ -65,6 +67,8 @@ PYTHONPATH=local-client python3 -m la_batch.cli project-server \
 ```
 
 The service prints a JSON line with a generated `token`. Paste the sidecar URL, token, and project name into the Web client's **Projects** page. Use `--token` when you want a stable token.
+
+Project files loaded from the sidecar cannot carry browser `File` handles. After loading a project, use **Bind images** on the Projects page and choose the local image directory. The client rebinds files by manifest path, basename, and suffix while preserving queue status and existing inference results.
 
 Endpoints:
 
@@ -106,6 +110,14 @@ Evaluation runs after category mapping and quality filtering:
 
 Reports include totals, per-image stats, per-category stats, status counts, IoU buckets, threshold summaries, and a conflict matrix.
 
+Use the Projects page validation panel or the CLI to check saved project consistency:
+
+```bash
+PYTHONPATH=local-client python3 -m la_batch.cli validate-project \
+  --project ./runs/demo \
+  --format text
+```
+
 ## Review Decisions
 
 Use the Review page to choose the final label source:
@@ -125,6 +137,8 @@ Keyboard shortcuts are active when focus is not in an input:
 - `4`: reject model
 
 Use **Accept high IoU** to batch-review TP matches above `qualityPolicy.autoAcceptIou`. Use **Image errors** to focus only on FP/FN/conflict rows for the currently selected image.
+
+The right preview panel has **Compare** and **Final** modes. Compare overlays manual and model boxes. Final overlays the final label set and lets you edit labels, toggle ignore/difficult/crowd, or delete a final shape. These edits are stored separately from the original standards and are included in project saves and final exports.
 
 ## AGX End To End
 
