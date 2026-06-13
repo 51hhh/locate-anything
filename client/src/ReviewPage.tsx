@@ -14,11 +14,13 @@ import {
   FolderOpen,
   Keyboard,
   ListFilter,
+  Maximize2,
   RotateCcw,
   Save,
   Upload,
   XCircle,
 } from "lucide-react";
+import { useI18n } from "./i18n";
 import type { BatchItem } from "./batch";
 import type {
   CategoryMappingEntry,
@@ -27,6 +29,7 @@ import type {
   EvalIouBucket,
   EvalLabelFile,
   EvalMatch,
+  EvalStatus,
   EvalStatusSummary,
   EvalThresholdSummary,
   EvalTotals,
@@ -36,6 +39,7 @@ import type {
   ReviewDecisionType,
   ReviewQualityPolicy,
 } from "./evaluation";
+import { SyncedImageViewer } from "./SyncedImageViewer";
 
 type ReviewView = "all" | "images" | "needs_review" | "current_errors" | "matched" | "fp" | "fn" | "conflicts" | "reviewed";
 export type ReviewSort = "priority" | "image" | "iou_low" | "iou_high" | "label";
@@ -110,6 +114,7 @@ export function ReviewPage({
   onPatchManualShapeFlags: (shapeId: string, patch: { ignored?: boolean; difficult?: boolean; crowd?: boolean }) => void;
   onPatchFinalLabelEdit: (shapeId: string, patch: FinalLabelEditPatch) => void;
 }) {
+  const { t } = useI18n();
   const [view, setView] = useState<ReviewView>("needs_review");
   const [sort, setSort] = useState<ReviewSort>("priority");
   const [visibleLimit, setVisibleLimit] = useState(MATCH_PAGE_SIZE);
@@ -179,13 +184,36 @@ export function ReviewPage({
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (!selectedMatch || isTypingTarget(event.target)) return;
-      const type = shortcutDecision(event.key);
+
+      // Arrow key navigation
+      if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+        event.preventDefault();
+        selectImageByOffset(event.key === "ArrowDown" ? 1 : -1);
+        return;
+      }
+
+      // Left/Right arrow for quick decision
+      if (event.key === "ArrowLeft" && selectedMatch.gt) {
+        event.preventDefault();
+        onDecision(selectedMatch, "keep_manual");
+        return;
+      }
+      if (event.key === "ArrowRight" && selectedMatch.pred) {
+        event.preventDefault();
+        onDecision(selectedMatch, "accept_model");
+        return;
+      }
+
+      // Legacy n/p navigation
       const nav = event.key.toLowerCase();
       if (nav === "n" || nav === "p") {
         event.preventDefault();
         selectImageByOffset(nav === "n" ? 1 : -1);
         return;
       }
+
+      // Number key decisions
+      const type = shortcutDecision(event.key);
       if (!type || !canApplyDecision(selectedMatch, type)) return;
       event.preventDefault();
       onDecision(selectedMatch, type);
@@ -217,53 +245,53 @@ export function ReviewPage({
     <section className="review-page">
       <div className="queue-hero">
         <div>
-          <span className="eyebrow">Evaluation</span>
-          <h2>{manualLabels.length ? `${manualLabels.length} standards loaded` : "No standards loaded"}</h2>
+          <span className="eyebrow">{t("evaluation.evaluation")}</span>
+          <h2>{manualLabels.length ? `${manualLabels.length} ${t("evaluation.standardsLoaded")}` : "No standards loaded"}</h2>
         </div>
         <div className="batch-actions">
           <Button size="sm" variant="secondary" icon={<Upload size={14} />} onClick={onImportLabels}>
-            Import labels
+            {t("buttons.importLabels")}
           </Button>
           <Button size="sm" variant="secondary" icon={<Save size={14} />} onClick={onSaveProject}>
-            Save project
+            {t("buttons.saveProject")}
           </Button>
           <Button size="sm" variant="secondary" icon={<Download size={14} />} disabled={!matches.length} onClick={onExportReport}>
-            Report
+            {t("buttons.report")}
           </Button>
           <Button size="sm" variant="secondary" icon={<Download size={14} />} disabled={!matches.length} onClick={onExportMatches}>
-            Matches
+            {t("buttons.matches")}
           </Button>
           <Button size="sm" variant="secondary" icon={<Download size={14} />} disabled={!matches.length} onClick={onExportCategorySummary}>
-            Categories
+            {t("buttons.categories")}
           </Button>
           <Button size="sm" variant="secondary" icon={<RotateCcw size={14} />} disabled={!reviewHistory.length} onClick={onUndoDecision}>
-            Undo
+            {t("buttons.undo")}
           </Button>
           <Button size="sm" variant="primary" icon={<FileCheck2 size={14} />} disabled={!manualLabels.length} onClick={onExportFinal}>
-            Final labels
+            {t("buttons.finalLabels")}
           </Button>
           <Button size="sm" variant="secondary-destructive" disabled={!manualLabels.length} onClick={onClearManual}>
-            Clear
+            {t("buttons.clear")}
           </Button>
         </div>
       </div>
 
       <div className="review-metrics">
-        <Metric label="manual" value={totals.manualShapes} />
-        <Metric label="model" value={totals.modelShapes} />
-        <Metric label="TP" value={totals.tp} />
-        <Metric label="strict FP" value={totals.fp} />
-        <Metric label="strict FN" value={totals.fn} />
-        <Metric label="conflict" value={totals.conflicts} />
-        <Metric label="precision" value={formatRatio(totals.precision)} />
-        <Metric label="recall" value={formatRatio(totals.recall)} />
+        <Metric label={t("evaluation.manual")} value={totals.manualShapes} />
+        <Metric label={t("evaluation.model")} value={totals.modelShapes} />
+        <Metric label={t("evaluation.tp")} value={totals.tp} />
+        <Metric label={t("evaluation.strictFP")} value={totals.fp} />
+        <Metric label={t("evaluation.strictFN")} value={totals.fn} />
+        <Metric label={t("evaluation.conflict")} value={totals.conflicts} />
+        <Metric label={t("evaluation.precision")} value={formatRatio(totals.precision)} />
+        <Metric label={t("evaluation.recall")} value={formatRatio(totals.recall)} />
       </div>
 
       <div className="review-metrics review-secondary-metrics">
-        <Metric label="ignored GT" value={totals.ignoredManual} />
-        <Metric label="ignored pred" value={totals.ignoredPredictions} />
-        <Metric label="difficult" value={totals.difficultManual} />
-        <Metric label="crowd" value={totals.crowdManual} />
+        <Metric label={t("evaluation.ignoredGT")} value={totals.ignoredManual} />
+        <Metric label={t("evaluation.ignoredPred")} value={totals.ignoredPredictions} />
+        <Metric label={t("evaluation.difficult")} value={totals.difficultManual} />
+        <Metric label={t("evaluation.crowd")} value={totals.crowdManual} />
         {thresholdSummary.slice(0, 4).map((item) => (
           <Metric
             key={item.iou_threshold}
@@ -644,7 +672,7 @@ export function ReviewPage({
           <h2>Import</h2>
           <span className="shortcut-hint">
             <Keyboard size={13} />
-            1 keep / 2 accept / 3 replace / 4 reject / n next / p prev
+            ↑↓ image | ← keep | → accept | 1-4 decision | n/p next/prev
           </span>
           <span>{importSummary ? `${importSummary.shapes} shapes / ${importSummary.issues.length} issues` : ""}</span>
         </div>
@@ -698,9 +726,10 @@ function ReviewPreview({
   onPatchManualShapeFlags: (shapeId: string, patch: { ignored?: boolean; difficult?: boolean; crowd?: boolean }) => void;
   onPatchFinalLabelEdit: (shapeId: string, patch: FinalLabelEditPatch) => void;
 }) {
-  const [previewMode, setPreviewMode] = useState<"compare" | "final">("compare");
+  const [previewMode, setPreviewMode] = useState<"compare" | "split" | "final">("split");
   const [url, setUrl] = useState<string | null>(null);
   const [size, setSize] = useState({ width: 0, height: 0 });
+  const [isFullscreen, setIsFullscreen] = useState(false);
   const item = useMemo(() => findBatchItem(match, batchItems), [batchItems, match]);
   const imageMatches = useMemo(
     () => matches.filter((itemMatch) => itemMatch.imageId === match?.imageId),
@@ -730,51 +759,161 @@ function ReviewPreview({
   }, [item?.file]);
 
   return (
-    <aside className="review-preview">
-      <div className="panel-heading">
-        <h2>Review</h2>
-        <span>{match?.imageId || "none"}</span>
-      </div>
-      <Tabs
-        size="sm"
-        value={previewMode}
-        onValueChange={(value) => setPreviewMode(value as "compare" | "final")}
-        tabs={[
-          { value: "compare", label: "Compare" },
-          { value: "final", label: `Final ${finalFile?.shapes.length ?? 0}` },
-        ]}
-      />
-      {url ? (
-        <div className="queue-preview-stage review-preview-stage">
-          <div className="queue-preview-image-wrap">
-            <img
-              src={url}
-              alt=""
-              onLoad={(event) =>
-                setSize({
-                  width: event.currentTarget.naturalWidth,
-                  height: event.currentTarget.naturalHeight,
-                })
-              }
-            />
-            {overlaySize.width > 0 && overlaySize.height > 0 ? (
-              <svg
-                className="overlay review-overlay"
-                viewBox={`0 0 ${overlaySize.width} ${overlaySize.height}`}
-                preserveAspectRatio="none"
-              >
-                {previewMode === "final"
-                  ? finalFile?.shapes.map((shape) => (
-                    <ReviewBox key={shape.id} shape={shape} selected={shape.id === match?.gt?.id || shape.id === `final:${match?.pred?.id}`} type="final" />
-                  ))
-                  : imageMatches.flatMap((itemMatch) => [
-                    itemMatch.gt ? <ReviewBox key={`${itemMatch.id}-gt`} shape={itemMatch.gt} selected={itemMatch.id === match?.id} type="manual" /> : null,
-                    itemMatch.pred ? <ReviewBox key={`${itemMatch.id}-pred`} shape={itemMatch.pred} selected={itemMatch.id === match?.id} type="model" /> : null,
-                  ])}
-              </svg>
-            ) : null}
-          </div>
+    <>
+      <aside className="review-preview">
+        <div className="panel-heading">
+          <h2>Review</h2>
+          <span>{match?.imageId || "none"}</span>
         </div>
+        <Tabs
+          size="sm"
+          value={previewMode}
+          onValueChange={(value) => setPreviewMode(value as "compare" | "split" | "final")}
+          tabs={[
+            { value: "split", label: "Split view" },
+            { value: "compare", label: "Overlay" },
+            { value: "final", label: `Final ${finalFile?.shapes.length ?? 0}` },
+          ]}
+        />
+        {previewMode === "split" && url && (
+          <div className="fullscreen-button-container">
+            <Button
+              size="sm"
+              variant="secondary"
+              icon={<Maximize2 size={14} />}
+              onClick={() => setIsFullscreen(true)}
+            >
+              全屏对比
+            </Button>
+          </div>
+        )}
+      {url ? (
+        previewMode === "split" ? (
+          <div className="review-split-view">
+            <div className="review-split-pane manual-pane">
+              <div className="review-pane-header">
+                <h3>手动标注</h3>
+                <span className="count-badge">{imageMatches.filter(m => m.gt).length}</span>
+              </div>
+              <div className="review-split-image-wrap">
+                <img
+                  src={url}
+                  alt=""
+                  onLoad={(event) =>
+                    setSize({
+                      width: event.currentTarget.naturalWidth,
+                      height: event.currentTarget.naturalHeight,
+                    })
+                  }
+                />
+                {overlaySize.width > 0 && overlaySize.height > 0 ? (
+                  <svg
+                    className="overlay review-overlay manual-overlay"
+                    viewBox={`0 0 ${overlaySize.width} ${overlaySize.height}`}
+                    preserveAspectRatio="none"
+                  >
+                    {imageMatches.map((itemMatch) =>
+                      itemMatch.gt ? (
+                        <ReviewBox
+                          key={`${itemMatch.id}-gt`}
+                          shape={itemMatch.gt}
+                          selected={itemMatch.id === match?.id}
+                          type="manual"
+                          status={itemMatch.status}
+                        />
+                      ) : null
+                    )}
+                  </svg>
+                ) : null}
+              </div>
+            </div>
+
+            <div className="review-split-pane model-pane">
+              <div className="review-pane-header">
+                <h3>模型预测</h3>
+                <span className="count-badge">{imageMatches.filter(m => m.pred).length}</span>
+              </div>
+              <div className="review-split-image-wrap">
+                <img
+                  src={url}
+                  alt=""
+                />
+                {overlaySize.width > 0 && overlaySize.height > 0 ? (
+                  <svg
+                    className="overlay review-overlay model-overlay"
+                    viewBox={`0 0 ${overlaySize.width} ${overlaySize.height}`}
+                    preserveAspectRatio="none"
+                  >
+                    {imageMatches.map((itemMatch) =>
+                      itemMatch.pred ? (
+                        <ReviewBox
+                          key={`${itemMatch.id}-pred`}
+                          shape={itemMatch.pred}
+                          selected={itemMatch.id === match?.id}
+                          type="model"
+                          status={itemMatch.status}
+                        />
+                      ) : null
+                    )}
+                  </svg>
+                ) : null}
+              </div>
+            </div>
+          </div>
+        ) : previewMode === "compare" ? (
+          <div className="queue-preview-stage review-preview-stage">
+            <div className="queue-preview-image-wrap">
+              <img
+                src={url}
+                alt=""
+                onLoad={(event) =>
+                  setSize({
+                    width: event.currentTarget.naturalWidth,
+                    height: event.currentTarget.naturalHeight,
+                  })
+                }
+              />
+              {overlaySize.width > 0 && overlaySize.height > 0 ? (
+                <svg
+                  className="overlay review-overlay"
+                  viewBox={`0 0 ${overlaySize.width} ${overlaySize.height}`}
+                  preserveAspectRatio="none"
+                >
+                  {imageMatches.flatMap((itemMatch) => [
+                    itemMatch.gt ? <ReviewBox key={`${itemMatch.id}-gt`} shape={itemMatch.gt} selected={itemMatch.id === match?.id} type="manual" status={itemMatch.status} /> : null,
+                    itemMatch.pred ? <ReviewBox key={`${itemMatch.id}-pred`} shape={itemMatch.pred} selected={itemMatch.id === match?.id} type="model" status={itemMatch.status} /> : null,
+                  ])}
+                </svg>
+              ) : null}
+            </div>
+          </div>
+        ) : (
+          <div className="queue-preview-stage review-preview-stage">
+            <div className="queue-preview-image-wrap">
+              <img
+                src={url}
+                alt=""
+                onLoad={(event) =>
+                  setSize({
+                    width: event.currentTarget.naturalWidth,
+                    height: event.currentTarget.naturalHeight,
+                  })
+                }
+              />
+              {overlaySize.width > 0 && overlaySize.height > 0 ? (
+                <svg
+                  className="overlay review-overlay"
+                  viewBox={`0 0 ${overlaySize.width} ${overlaySize.height}`}
+                  preserveAspectRatio="none"
+                >
+                  {finalFile?.shapes.map((shape) => (
+                    <ReviewBox key={shape.id} shape={shape} selected={shape.id === match?.gt?.id || shape.id === `final:${match?.pred?.id}`} type="final" />
+                  ))}
+                </svg>
+              ) : null}
+            </div>
+          </div>
+        )
       ) : (
         <div className="empty-result">
           <FolderOpen size={18} />
@@ -876,6 +1015,61 @@ function ReviewPreview({
         </div>
       ) : null}
     </aside>
+
+    {isFullscreen && url && overlaySize.width > 0 && (
+      <SyncedImageViewer
+        leftImageUrl={url}
+        rightImageUrl={url}
+        leftTitle="手动标注"
+        rightTitle="模型预测"
+        leftCount={imageMatches.filter(m => m.gt).length}
+        rightCount={imageMatches.filter(m => m.pred).length}
+        imageWidth={overlaySize.width}
+        imageHeight={overlaySize.height}
+        leftOverlay={
+          <svg
+            className="overlay review-overlay manual-overlay"
+            viewBox={`0 0 ${overlaySize.width} ${overlaySize.height}`}
+            preserveAspectRatio="none"
+            style={{ position: "absolute", inset: 0, width: "100%", height: "100%", pointerEvents: "none" }}
+          >
+            {imageMatches.map((itemMatch) =>
+              itemMatch.gt ? (
+                <ReviewBox
+                  key={`${itemMatch.id}-gt`}
+                  shape={itemMatch.gt}
+                  selected={itemMatch.id === match?.id}
+                  type="manual"
+                  status={itemMatch.status}
+                />
+              ) : null
+            )}
+          </svg>
+        }
+        rightOverlay={
+          <svg
+            className="overlay review-overlay model-overlay"
+            viewBox={`0 0 ${overlaySize.width} ${overlaySize.height}`}
+            preserveAspectRatio="none"
+            style={{ position: "absolute", inset: 0, width: "100%", height: "100%", pointerEvents: "none" }}
+          >
+            {imageMatches.map((itemMatch) =>
+              itemMatch.pred ? (
+                <ReviewBox
+                  key={`${itemMatch.id}-pred`}
+                  shape={itemMatch.pred}
+                  selected={itemMatch.id === match?.id}
+                  type="model"
+                  status={itemMatch.status}
+                />
+              ) : null
+            )}
+          </svg>
+        }
+        onClose={() => setIsFullscreen(false)}
+      />
+    )}
+  </>
   );
 }
 
@@ -883,15 +1077,18 @@ function ReviewBox({
   shape,
   selected,
   type,
+  status,
 }: {
   shape: { label: string; bbox?: [number, number, number, number] };
   selected: boolean;
   type: "manual" | "model" | "final";
+  status?: EvalStatus;
 }) {
   if (!shape.bbox) return null;
   const [x1, y1, x2, y2] = shape.bbox;
+  const className = `review-box ${type} ${selected ? "selected" : ""} ${status ? `status-${status}` : ""}`;
   return (
-    <g className={`review-box ${type} ${selected ? "selected" : ""}`}>
+    <g className={className}>
       <rect x={x1} y={y1} width={Math.max(0, x2 - x1)} height={Math.max(0, y2 - y1)} />
       <text x={x1 + 6} y={Math.max(16, y1 + 18)}>
         {shape.label}
