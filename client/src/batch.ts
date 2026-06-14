@@ -21,6 +21,12 @@ export type BatchItem = {
   file?: File;
   sourceHash?: string;
   inferenceHash?: string;
+  stage?: string;
+  rerunRequest?: {
+    maxInferencePixels: number;
+    maxInferenceSide: number;
+  };
+  rerunRequestId?: string;
   result?: InferenceResponse;
   error?: string;
 };
@@ -112,6 +118,7 @@ export function buildPredictionsJsonl(items: BatchItem[]) {
         path: item.entry.path,
         request_id: item.result?.request_id,
         status: item.result?.status,
+        stage: item.stage,
         image: {
           path: item.entry.path,
           width: item.result?.image.width ?? item.entry.width,
@@ -140,6 +147,7 @@ export function buildFailedJsonl(items: BatchItem[]) {
         image_id: item.entry.image_id,
         path: item.entry.path,
         attempt: item.attempts,
+        stage: item.stage,
         error: {
           message: item.error || "failed",
         },

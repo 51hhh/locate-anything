@@ -70,6 +70,12 @@ export function inferImage(server: string, input: InferImageRequest) {
   form.append("point_mode", String(input.pointMode));
   form.append("max_new_tokens", String(input.maxNewTokens));
   form.append("return_raw", String(input.returnRaw));
+  if (typeof input.maxInferencePixels === "number") {
+    form.append("max_inference_pixels", String(input.maxInferencePixels));
+  }
+  if (typeof input.maxInferenceSide === "number") {
+    form.append("max_inference_side", String(input.maxInferenceSide));
+  }
 
   return requestJson<InferenceResponse>(`${normalizeServer(server)}/v1/infer/image`, {
     method: "POST",

@@ -108,6 +108,8 @@ export type InferenceResponse = {
     mode: DecodingMode;
     point_mode: boolean;
     max_new_tokens: number;
+    max_inference_pixels?: number;
+    max_inference_side?: number;
   };
   prompt: string;
   detections: Detection[];
@@ -130,4 +132,6 @@ export type InferImageRequest = {
   pointMode: boolean;
   maxNewTokens: number;
   returnRaw: boolean;
+  maxInferencePixels?: number;
+  maxInferenceSide?: number;
 };

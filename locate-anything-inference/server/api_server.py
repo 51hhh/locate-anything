@@ -242,13 +242,17 @@ def decode_image(image_bytes: bytes) -> Image.Image:
     return img.convert("RGB")
 
 
-def resize_for_inference(img: Image.Image) -> tuple[Image.Image, bool]:
+def resize_for_inference(
+    img: Image.Image,
+    max_inference_pixels: int,
+    max_inference_side: int,
+) -> tuple[Image.Image, bool]:
     width, height = img.size
     scale = 1.0
-    if MAX_INFERENCE_SIDE > 0:
-        scale = min(scale, MAX_INFERENCE_SIDE / max(width, height))
-    if MAX_INFERENCE_PIXELS > 0 and width * height > MAX_INFERENCE_PIXELS:
-        scale = min(scale, (MAX_INFERENCE_PIXELS / float(width * height)) ** 0.5)
+    if max_inference_side > 0:
+        scale = min(scale, max_inference_side / max(width, height))
+    if max_inference_pixels > 0 and width * height > max_inference_pixels:
+        scale = min(scale, (max_inference_pixels / float(width * height)) ** 0.5)
     if scale >= 1.0:
         return img, False
     next_size = (
@@ -389,6 +393,8 @@ async def infer_image(
     source_image_sha256: Optional[str] = Form(None),
     source_width: Optional[int] = Form(None),
     source_height: Optional[int] = Form(None),
+    max_inference_pixels: Optional[int] = Form(None),
+    max_inference_side: Optional[int] = Form(None),
 ) -> JSONResponse:
     global _last_success_at, _request_count
     request_id = request_id or f"req_{int(time.time() * 1000)}"
@@ -411,6 +417,24 @@ async def infer_image(
             400,
             "INVALID_MAX_NEW_TOKENS",
             "max_new_tokens must be between 256 and 4096",
+            False,
+        )
+    request_max_inference_pixels = max_inference_pixels if max_inference_pixels is not None else MAX_INFERENCE_PIXELS
+    request_max_inference_side = max_inference_side if max_inference_side is not None else MAX_INFERENCE_SIDE
+    if request_max_inference_pixels < 0 or request_max_inference_pixels > MAX_DECODE_PIXELS:
+        return error_response(
+            request_id,
+            400,
+            "INVALID_MAX_INFERENCE_PIXELS",
+            f"max_inference_pixels must be between 0 and MAX_DECODE_PIXELS={MAX_DECODE_PIXELS}",
+            False,
+        )
+    if request_max_inference_side < 0 or request_max_inference_side > 8192:
+        return error_response(
+            request_id,
+            400,
+            "INVALID_MAX_INFERENCE_SIDE",
+            "max_inference_side must be between 0 and 8192",
             False,
         )
 
@@ -436,6 +460,8 @@ async def infer_image(
             mode=mode,
             point_mode=bool(point_mode),
             max_new_tokens=int(max_new_tokens),
+            max_inference_pixels=request_max_inference_pixels,
+            max_inference_side=request_max_inference_side,
             queue_depth=queue_depth(),
         )
         image_bytes = await image.read()
@@ -455,7 +481,11 @@ async def infer_image(
             return error_response(request_id, 400, "INVALID_IMAGE", str(exc), False)
 
         source_width_actual, source_height_actual = source_img.size
-        pil_img, resized = resize_for_inference(source_img)
+        pil_img, resized = resize_for_inference(
+            source_img,
+            request_max_inference_pixels,
+            request_max_inference_side,
+        )
         inference_hash = hash_inference_image(pil_img)
         inference_width, inference_height = pil_img.size
         prompt = build_prompt(task, category, bool(point_mode))
@@ -470,6 +500,8 @@ async def infer_image(
             inference_width=inference_width,
             inference_height=inference_height,
             resized=resized,
+            max_inference_pixels=request_max_inference_pixels,
+            max_inference_side=request_max_inference_side,
             source_image_sha256=source_hash,
         )
 
@@ -530,6 +562,8 @@ async def infer_image(
                 "mode": mode,
                 "point_mode": bool(point_mode),
                 "max_new_tokens": int(max_new_tokens),
+                "max_inference_pixels": request_max_inference_pixels,
+                "max_inference_side": request_max_inference_side,
             },
             "prompt": prompt,
             "detections": parsed["detections"],
@@ -565,6 +599,8 @@ async def infer_image(
             source_height=source_height_actual,
             inference_width=inference_width,
             inference_height=inference_height,
+            max_inference_pixels=request_max_inference_pixels,
+            max_inference_side=request_max_inference_side,
         )
         return JSONResponse(status_code=200, content=content)
     finally:

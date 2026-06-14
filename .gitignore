@@ -6,5 +6,7 @@ client/dist/
 
 locate-anything-inference/logs/*
 !locate-anything-inference/logs/.gitkeep
+runs/
+.mindfs/
 
 .DS_Store
