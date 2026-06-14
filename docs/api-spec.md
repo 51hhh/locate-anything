@@ -380,12 +380,15 @@ Content-Type: multipart/form-data
 | point_mode | bool | 否 | 按 task 默认 | GUI 和 Pointing 任务生效 |
 | max_new_tokens | int | 否 | 按 task 默认 | 256 到 4096 |
 | return_raw | bool | 否 | true | 是否返回模型原始文本 |
+| max_inference_pixels | int | 否 | 服务端配置 | 单次请求的推理像素上限，0 表示不按像素上限缩放 |
+| max_inference_side | int | 否 | 服务端配置 | 单次请求的推理长边上限，0 表示不按长边上限缩放 |
 
 图片输入规则：
 
 - 业务层不限制图片格式、尺寸和宽高比例。
 - 推理端只要求图片能够被正常解码为 RGB 图像。
 - 推理端可按 `MAX_INFERENCE_PIXELS` / `MAX_INFERENCE_SIDE` 做内存保护缩放，但不裁剪原图。
+- 客户端可在单次请求中传 `max_inference_pixels` / `max_inference_side` 覆盖默认值，用于低分辨率快跑和高分辨率重跑。
 - 如果图片无法解码，返回 `INVALID_IMAGE`。
 - 客户端也可自行做压缩或 resize，但必须记录原始图片尺寸和推理图片尺寸。
 - 返回坐标映射到 `source_width` / `source_height`，用于直接叠加到本地原图预览。
@@ -443,6 +446,8 @@ curl -X POST http://192.168.31.223:8080/v1/infer/image \
   -F "mode=fast" \
   -F "point_mode=false" \
   -F "max_new_tokens=512" \
+  -F "max_inference_pixels=900000" \
+  -F "max_inference_side=1280" \
   -F "return_raw=true"
 ```
 
@@ -467,7 +472,9 @@ curl -X POST http://192.168.31.223:8080/v1/infer/image \
     "category": "volleyball",
     "mode": "fast",
     "point_mode": false,
-    "max_new_tokens": 512
+    "max_new_tokens": 512,
+    "max_inference_pixels": 900000,
+    "max_inference_side": 1280
   },
   "prompt": "Locate all the instances that matches the following description: volleyball.",
   "detections": [
