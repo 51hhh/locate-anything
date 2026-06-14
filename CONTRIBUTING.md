@@ -2,6 +2,8 @@
 
 Thank you for your interest in contributing to LocateAnything! This document provides guidelines and instructions for contributing to the project.
 
+English | [简体中文](CONTRIBUTING_zh.md)
+
 ## 🎯 Ways to Contribute
 
 - 🐛 Report bugs and issues

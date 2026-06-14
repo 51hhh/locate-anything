@@ -11,6 +11,8 @@
 ![React](https://img.shields.io/badge/react-19.2.0-61dafb.svg)
 ![TypeScript](https://img.shields.io/badge/typescript-5.9.3-blue.svg)
 
+English | [简体中文](README_zh.md)
+
 [Features](#features) • [Quick Start](#quick-start) • [Documentation](#documentation) • [Screenshots](#screenshots)
 
 </div>
